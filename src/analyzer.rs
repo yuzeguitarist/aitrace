@@ -1274,6 +1274,9 @@ fn matching_schemas(schemas: &[SchemaRef], preset: Preset) -> Vec<&SchemaRef> {
             !schema
                 .schema_name
                 .eq_ignore_ascii_case("filedescriptortimeslices")
+                && !schema
+                    .schema_name
+                    .eq_ignore_ascii_case("diskiolatencyaverages")
         });
     }
     if preset == Preset::Energy

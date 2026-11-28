@@ -160,6 +160,7 @@ struct RawOutput {
     kind: &'static str,
     trace: String,
     evidence: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     raw_kind: Option<String>,
     text: String,
     nearby: Vec<RowExcerpt>,
@@ -198,7 +199,7 @@ pub fn inspect(trace: PathBuf, format: OutputFormat, limit: usize) -> Result<()>
     let mut schemas = toc.schemas;
     schemas.truncate(limit);
     let trace_s = trace.display().to_string();
-    let mut recommended_next = available_views
+    let recommended_next = available_views
         .iter()
         .take(4)
         .map(|view| {
@@ -215,7 +216,6 @@ pub fn inspect(trace: PathBuf, format: OutputFormat, limit: usize) -> Result<()>
             )
         })
         .collect::<Vec<_>>();
-    recommended_next.push(format!("aitrace index {}", shell_quote(&trace)));
     let output = InspectOutput {
         kind: "aitrace.inspect.v1",
         trace: trace_s.clone(),
@@ -464,11 +464,22 @@ pub fn diagnose(
         .iter()
         .map(|agg| compact_cpu_line(agg, repo.as_deref(), false))
         .collect::<Result<Vec<_>>>()?;
-    let main = main_aggs
+    let mut main = main_aggs
         .iter()
         .map(|agg| compact_cpu_line(agg, repo.as_deref(), true))
         .collect::<Result<Vec<_>>>()?;
-    let swift = swift_signal_lines(&aggs, limit.clamp(2, 6));
+    main.retain(|line| !top.contains(line));
+    let mut swift = swift_signal_lines(&aggs, limit.clamp(2, 6));
+    let prior_evidence = top
+        .iter()
+        .chain(main.iter())
+        .filter_map(|line| evidence_from_line(line))
+        .collect::<BTreeSet<_>>();
+    swift.retain(|line| {
+        evidence_from_line(line)
+            .map(|evidence| !prior_evidence.contains(&evidence))
+            .unwrap_or(true)
+    });
     let rca = rca_lines(&aggs, &rows, repo.as_deref(), target.as_deref())?;
     let mut ev = Vec::new();
     for line in rca.iter().chain(top.iter()).chain(main.iter()) {
@@ -498,15 +509,9 @@ pub fn diagnose(
             )]
         });
 
-    let trace_label = trace
-        .file_name()
-        .and_then(|name| name.to_str())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| trace.display().to_string());
-
     let mut output = DiagnoseOutput {
         v: "aitrace.diagnose.v1",
-        trace: trace_label,
+        trace: trace.display().to_string(),
         run: resolved_run,
         target,
         rows: indexed_rows,
@@ -516,7 +521,7 @@ pub fn diagnose(
         main,
         swift,
         src: source_hints,
-        ev,
+        ev: Vec::new(),
         next,
     };
     trim_diagnose_to_budget(&mut output, budget, format);
@@ -646,7 +651,7 @@ pub fn drill(
     format: OutputFormat,
 ) -> Result<()> {
     let (conn, _, _) = ensure_index_for(&trace, Some(preset), no_auto_index, None)?;
-    let evidence = if id.starts_with("ev:") {
+    let evidence = if is_evidence_id_input(&id) {
         normalize_evidence_input(&id)
     } else {
         resolve_finding_id(&conn, preset, &trace, &id)?
@@ -1346,114 +1351,100 @@ fn prioritize_views_for_trace(mut views: Vec<String>, schemas: &[SchemaRef]) -> 
     views
 }
 
+#[derive(Debug)]
+struct XmlNode {
+    name: String,
+    attrs: Vec<(String, String)>,
+    text: String,
+    children: Vec<XmlNode>,
+}
+
+impl XmlNode {
+    fn new(e: &BytesStart<'_>) -> Self {
+        Self {
+            name: String::from_utf8_lossy(e.name().as_ref()).into_owned(),
+            attrs: e
+                .attributes()
+                .with_checks(false)
+                .flatten()
+                .map(|attr| {
+                    (
+                        String::from_utf8_lossy(attr.key.as_ref()).into_owned(),
+                        attr.unescape_value()
+                            .map(|value| value.into_owned())
+                            .unwrap_or_else(|_| {
+                                String::from_utf8_lossy(attr.value.as_ref()).into_owned()
+                            }),
+                    )
+                })
+                .collect(),
+            text: String::new(),
+            children: Vec::new(),
+        }
+    }
+
+    fn attr(&self, key: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(attr, _)| attr == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn push_text(&mut self, text: &str) {
+        self.text.push_str(text);
+    }
+}
+
 fn parse_rows(xml: &[u8], limit: usize) -> Result<Vec<ParsedRow>> {
     let mut reader = Reader::from_reader(Cursor::new(xml));
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut rows = Vec::new();
-
-    let mut in_row = false;
-    let mut row_depth = 0usize;
-    let mut current_text = Vec::<String>::new();
-    let mut row_index = 0usize;
     let mut refs = HashMap::<String, String>::new();
-    let mut element_stack = Vec::<String>::new();
-    let mut merge_next_text = false;
-    let mut last_text_element = None::<String>;
+    let mut stack = Vec::<XmlNode>::new();
+    let mut row_index = 0usize;
 
     loop {
         match reader.read_event_into(&mut buf)? {
-            Event::Start(e) if e.name().as_ref() == b"row" && !in_row => {
-                in_row = true;
-                row_depth = 1;
-                row_index += 1;
-                current_text.clear();
-                element_stack.clear();
-                element_stack.push("row".to_string());
-                merge_next_text = false;
-                last_text_element = None;
-                append_attrs_text(&mut current_text, &e, &mut refs);
-            }
-            Event::Empty(e) if e.name().as_ref() == b"row" && !in_row => {
-                row_index += 1;
-                current_text.clear();
-                append_attrs_text(&mut current_text, &e, &mut refs);
-                rows.push(ParsedRow {
-                    row_index,
-                    flat_text: output::one_line(&current_text.join(" ")),
-                });
-                if rows.len() >= limit {
-                    break;
+            Event::Start(e) => {
+                if !stack.is_empty() || e.name().as_ref() == b"row" {
+                    stack.push(XmlNode::new(&e));
                 }
             }
-            Event::Start(e) if in_row => {
-                row_depth += 1;
-                element_stack.push(String::from_utf8_lossy(e.name().as_ref()).into_owned());
-                merge_next_text = false;
-                last_text_element = None;
-                append_attrs_text(&mut current_text, &e, &mut refs);
-            }
-            Event::Empty(e) if in_row => {
-                merge_next_text = false;
-                last_text_element = None;
-                append_attrs_text(&mut current_text, &e, &mut refs);
-            }
-            Event::Text(e) if in_row => {
-                let raw = String::from_utf8_lossy(e.as_ref());
-                let text = quick_xml::escape::unescape(&raw)
-                    .map(|text| text.into_owned())
-                    .unwrap_or_else(|_| raw.into_owned())
-                    .trim()
-                    .to_string();
-                let element = element_stack.last().cloned().unwrap_or_default();
-                if !text.is_empty() {
-                    if merge_next_text && last_text_element.as_deref() == Some(element.as_str()) {
-                        if let Some(last) = current_text.last_mut() {
-                            last.push_str(&text);
-                        }
-                    } else {
-                        push_xml_text_part(&mut current_text, &element, &text);
+            Event::Empty(e) => {
+                if !stack.is_empty() || e.name().as_ref() == b"row" {
+                    let node = XmlNode::new(&e);
+                    if finish_xml_node(node, &mut stack, &mut refs, &mut rows, &mut row_index)
+                        && rows.len() >= limit
+                    {
+                        break;
                     }
-                    last_text_element = Some(element);
-                }
-                merge_next_text = false;
-            }
-            Event::GeneralRef(e) if in_row => {
-                let text = resolve_xml_ref(&e);
-                let element = element_stack.last().cloned().unwrap_or_default();
-                if !text.is_empty() {
-                    if last_text_element.as_deref() == Some(element.as_str()) {
-                        if let Some(last) = current_text.last_mut() {
-                            last.push_str(&text);
-                        }
-                    } else {
-                        push_xml_text_part(&mut current_text, &element, &text);
-                    }
-                    last_text_element = Some(element);
-                    merge_next_text = true;
                 }
             }
-            Event::CData(e) if in_row => {
-                let text = String::from_utf8_lossy(e.as_ref()).trim().to_string();
-                if !text.is_empty() {
-                    let element = element_stack.last().cloned().unwrap_or_default();
-                    push_xml_text_part(&mut current_text, &element, &text);
-                    last_text_element = Some(element);
+            Event::Text(e) => {
+                if let Some(node) = stack.last_mut() {
+                    let raw = String::from_utf8_lossy(e.as_ref());
+                    let text = quick_xml::escape::unescape(&raw)
+                        .map(|text| text.into_owned())
+                        .unwrap_or_else(|_| raw.into_owned());
+                    node.push_text(text.trim());
                 }
-                merge_next_text = false;
             }
-            Event::End(_) if in_row => {
-                element_stack.pop();
-                row_depth = row_depth.saturating_sub(1);
-                merge_next_text = false;
-                last_text_element = None;
-                if row_depth == 0 {
-                    in_row = false;
-                    rows.push(ParsedRow {
-                        row_index,
-                        flat_text: output::one_line(&current_text.join(" ")),
-                    });
-                    if rows.len() >= limit {
+            Event::GeneralRef(e) => {
+                if let Some(node) = stack.last_mut() {
+                    node.push_text(&resolve_xml_ref(&e));
+                }
+            }
+            Event::CData(e) => {
+                if let Some(node) = stack.last_mut() {
+                    node.push_text(String::from_utf8_lossy(e.as_ref()).trim());
+                }
+            }
+            Event::End(_) => {
+                if let Some(node) = stack.pop() {
+                    if finish_xml_node(node, &mut stack, &mut refs, &mut rows, &mut row_index)
+                        && rows.len() >= limit
+                    {
                         break;
                     }
                 }
@@ -1467,12 +1458,184 @@ fn parse_rows(xml: &[u8], limit: usize) -> Result<Vec<ParsedRow>> {
     Ok(rows)
 }
 
-fn push_xml_text_part(parts: &mut Vec<String>, element: &str, text: &str) {
-    if element.is_empty() || element == "row" {
-        parts.push(text.to_string());
-    } else {
-        parts.push(format!("{element}={text}"));
+fn finish_xml_node(
+    node: XmlNode,
+    stack: &mut [XmlNode],
+    refs: &mut HashMap<String, String>,
+    rows: &mut Vec<ParsedRow>,
+    row_index: &mut usize,
+) -> bool {
+    if node.name == "row" && stack.is_empty() {
+        *row_index += 1;
+        rows.push(ParsedRow {
+            row_index: *row_index,
+            flat_text: flatten_xml_row(&node, refs),
+        });
+        return true;
     }
+
+    if let Some(id) = node.attr("id") {
+        refs.insert(id.to_string(), canonical_xml_node(&node, refs));
+    }
+    if let Some(parent) = stack.last_mut() {
+        parent.children.push(node);
+    }
+    false
+}
+
+fn flatten_xml_row(row: &XmlNode, refs: &HashMap<String, String>) -> String {
+    let mut parts = xml_attr_parts(row, &["id", "ref"]);
+    for child in &row.children {
+        let value = canonical_xml_node(child, refs);
+        if value.is_empty() {
+            continue;
+        }
+        let label = if child.name == "tagged-backtrace" {
+            "stack"
+        } else {
+            child.name.as_str()
+        };
+        parts.push(format!("{label}={value}"));
+    }
+    output::one_line(&parts.join(" "))
+}
+
+fn xml_attr_parts(node: &XmlNode, skip: &[&str]) -> Vec<String> {
+    node.attrs
+        .iter()
+        .filter(|(key, value)| !skip.contains(&key.as_str()) && !value.trim().is_empty())
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect()
+}
+
+fn canonical_xml_node(node: &XmlNode, refs: &HashMap<String, String>) -> String {
+    if let Some(ref_id) = node.attr("ref") {
+        if let Some(value) = refs.get(ref_id) {
+            return value.clone();
+        }
+    }
+
+    match node.name.as_str() {
+        "tagged-backtrace" | "backtrace" => {
+            let frames = node
+                .children
+                .iter()
+                .map(|child| canonical_xml_node(child, refs))
+                .filter(|value| !value.is_empty())
+                .collect::<Vec<_>>()
+                .join(" < ");
+            if !frames.is_empty() {
+                return frames;
+            }
+        }
+        "frame" => return canonical_frame_node(node, refs),
+        "binary" => return canonical_binary_node(node),
+        _ => {}
+    }
+
+    let fmt = node
+        .attr("fmt")
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(fmt) = fmt {
+        let extras = xml_attr_parts(node, &["id", "ref", "fmt"]);
+        return if extras.is_empty() {
+            fmt.to_string()
+        } else {
+            format!("{} {}", fmt, extras.join(" "))
+        };
+    }
+
+    let name = node
+        .attr("name")
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let text = node.text.trim();
+    let child_text = node
+        .children
+        .iter()
+        .map(|child| {
+            let value = canonical_xml_node(child, refs);
+            if value.is_empty() {
+                value
+            } else {
+                format!("{}={value}", child.name)
+            }
+        })
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let mut base = if let Some(name) = name {
+        name.to_string()
+    } else if !text.is_empty() {
+        text.to_string()
+    } else {
+        child_text.clone()
+    };
+    if !child_text.is_empty() && !base.contains(&child_text) && base != child_text {
+        if !base.is_empty() {
+            base.push(' ');
+        }
+        base.push_str(&child_text);
+    }
+
+    let extras = xml_attr_parts(node, &["id", "ref", "fmt", "name"]);
+    if !extras.is_empty() {
+        if !base.is_empty() {
+            base.push(' ');
+        }
+        base.push_str(&extras.join(" "));
+    }
+    base
+}
+
+fn canonical_frame_node(node: &XmlNode, refs: &HashMap<String, String>) -> String {
+    let mut name = node
+        .attr("name")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| node.text.trim())
+        .to_string();
+    let addr = node.attr("addr").unwrap_or("");
+    if name.is_empty() {
+        name = addr.to_string();
+    } else if !addr.is_empty()
+        && (name == "<deduplicated_symbol>" || name.starts_with("0x"))
+        && name != addr
+    {
+        name = format!("{name}@{addr}");
+    }
+
+    if let Some(binary) = node.children.iter().find(|child| child.name == "binary") {
+        let binary = canonical_xml_node(binary, refs);
+        if !binary.is_empty() {
+            return format!("{name} [{binary}]");
+        }
+    }
+    name
+}
+
+fn canonical_binary_node(node: &XmlNode) -> String {
+    if let Some(name) = node
+        .attr("name")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return name.to_string();
+    }
+    if let Some(path) = node
+        .attr("path")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(path)
+            .to_string();
+    }
+    node.text.trim().to_string()
 }
 
 fn resolve_xml_ref(reference: &quick_xml::events::BytesRef<'_>) -> String {
@@ -1486,61 +1649,6 @@ fn resolve_xml_ref(reference: &quick_xml::events::BytesRef<'_>) -> String {
         b"quot" => "\"".to_string(),
         b"apos" => "'".to_string(),
         other => format!("&{};", String::from_utf8_lossy(other)),
-    }
-}
-
-fn append_attrs_text(
-    parts: &mut Vec<String>,
-    e: &BytesStart<'_>,
-    refs: &mut HashMap<String, String>,
-) {
-    let element = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-    let attrs = e
-        .attributes()
-        .with_checks(false)
-        .flatten()
-        .map(|attr| {
-            (
-                String::from_utf8_lossy(attr.key.as_ref()).into_owned(),
-                attr.unescape_value()
-                    .map(|value| value.into_owned())
-                    .unwrap_or_else(|_| String::from_utf8_lossy(attr.value.as_ref()).into_owned()),
-            )
-        })
-        .collect::<Vec<_>>();
-
-    if let Some((_, ref_id)) = attrs.iter().find(|(key, _)| key == "ref") {
-        if let Some(value) = refs.get(ref_id) {
-            parts.push(value.clone());
-            return;
-        }
-    }
-
-    let id = attrs
-        .iter()
-        .find(|(key, _)| key == "id")
-        .map(|(_, value)| value.clone());
-    if let Some((_, fmt)) = attrs.iter().find(|(key, _)| key == "fmt") {
-        if !fmt.trim().is_empty() {
-            let token = format!("{element}={fmt}");
-            parts.push(token.clone());
-            if let Some(id) = id {
-                refs.insert(id, token);
-            }
-        }
-    }
-
-    for (key, value) in attrs {
-        if !value.trim().is_empty() {
-            match key.as_ref() {
-                "fmt" => {}
-                "name" | "documentation" | "schema" | "mnemonic" => {
-                    parts.push(format!("{key}={value}"));
-                }
-                "id" | "ref" => {}
-                _ => parts.push(format!("{key}={value}")),
-            }
-        }
     }
 }
 
@@ -1859,7 +1967,24 @@ fn medium_cpu_threshold(unit: &str) -> f64 {
 }
 
 fn cpu_symbols_for_row(row: &IndexedRow) -> Vec<String> {
-    let mut candidates = symbols_from_text(&row.flat_text);
+    let frames = stack_frame_candidates(&row.flat_text);
+    let process_key = process_hint(&row.flat_text).and_then(|process| {
+        process
+            .split_whitespace()
+            .next()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(ToString::to_string)
+    });
+    let mut candidates = Vec::new();
+    if let Some(process_key) = process_key.as_deref() {
+        for (symbol, binary) in &frames {
+            if binary.as_deref() == Some(process_key) {
+                candidates.push(symbol.clone());
+            }
+        }
+    }
+    candidates.extend(symbols_from_text(&row.flat_text));
     if let Some(symbol) = &row.symbol_hint {
         candidates.insert(0, normalize_swift_symbol(symbol));
     }
@@ -1891,8 +2016,44 @@ fn cpu_symbols_for_row(row: &IndexedRow) -> Vec<String> {
     }
 }
 
-fn symbols_from_text(text: &str) -> Vec<String> {
+fn stack_frame_candidates(text: &str) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
+    if let Some(pos) = text.find("stack=") {
+        let after = &text[pos + "stack=".len()..];
+        let end = next_attr_offset(after).unwrap_or(after.len());
+        for frame in after[..end].split(" < ") {
+            let frame = frame.trim();
+            let (frame, binary) = if frame.ends_with(']') {
+                frame
+                    .rfind(" [")
+                    .map(|pos| {
+                        (
+                            frame[..pos].trim(),
+                            Some(frame[pos + 2..frame.len() - 1].trim().to_string()),
+                        )
+                    })
+                    .unwrap_or((frame, None))
+            } else {
+                (frame, None)
+            };
+            let frame = frame
+                .find("@0x")
+                .map(|pos| frame[..pos].trim())
+                .unwrap_or(frame);
+            if !frame.is_empty() {
+                out.push((clean_token(frame), binary));
+            }
+        }
+    }
+    out
+}
+
+fn symbols_from_text(text: &str) -> Vec<String> {
+    let mut out = stack_frame_candidates(text)
+        .into_iter()
+        .map(|(symbol, _)| symbol)
+        .collect::<Vec<_>>();
+
     let mut rest = text;
     while let Some(pos) = rest.find("name=") {
         let after = &rest[pos + "name=".len()..];
@@ -2032,6 +2193,7 @@ fn rca_lines(
     if let Some(main) = aggs
         .iter()
         .find(|agg| is_main_thread(agg.thread.as_deref(), &agg.first_excerpt))
+        .filter(|agg| !out.iter().any(|line| line.contains(&agg.first_evidence)))
     {
         let src = source_hint_for_symbol(repo, &main.symbol)?
             .map(|src| format!(" src={src}"))
@@ -2311,12 +2473,11 @@ fn cpu_mix_line(rows: &[IndexedRow]) -> String {
     }
 
     format!(
-        "cpu={} main={:.0}% system={:.0}% swift_async={:.0}% rows={}",
+        "cpu={} main={:.0}% system={:.0}% swift_async={:.0}%",
         format_cpu_weight(total_weight, unit),
         main_weight * 100.0 / total_weight,
         system_weight * 100.0 / total_weight,
-        swift_weight * 100.0 / total_weight,
-        rows.len()
+        swift_weight * 100.0 / total_weight
     )
 }
 
@@ -2518,7 +2679,7 @@ fn trim_diagnose_to_budget(output: &mut DiagnoseOutput, budget: usize, format: O
 }
 
 fn evidence_from_line(line: &str) -> Option<String> {
-    let start = line.find("ev=ev:")? + "ev=".len();
+    let start = line.find("ev=")? + "ev=".len();
     let end = line[start..]
         .find(char::is_whitespace)
         .map(|offset| start + offset)
@@ -2775,7 +2936,7 @@ fn preset_from_long_name(name: &str) -> Option<Preset> {
 
 fn table_evidence_id(preset: Preset, schema: &SchemaRef) -> String {
     format!(
-        "ev:{}:{}:{}",
+        "{}:{}:{}",
         preset_evidence_code(preset),
         schema.run,
         schema.table_index
@@ -2784,12 +2945,28 @@ fn table_evidence_id(preset: Preset, schema: &SchemaRef) -> String {
 
 fn row_evidence_id(preset: Preset, schema: &SchemaRef, row_index: usize) -> String {
     format!(
-        "ev:{}:{}:{}:{}",
+        "{}:{}:{}:{}",
         preset_evidence_code(preset),
         schema.run,
         schema.table_index,
         row_index
     )
+}
+
+fn is_evidence_id_input(id: &str) -> bool {
+    if id.starts_with("ev:") {
+        return true;
+    }
+    let parts = id.split(':').collect::<Vec<_>>();
+    if parts.len() != 3 && parts.len() != 4 {
+        return false;
+    }
+    !parts[0].is_empty()
+        && parts[0].bytes().all(|b| b.is_ascii_lowercase())
+        && parts[2].bytes().all(|b| b.is_ascii_digit())
+        && parts
+            .get(3)
+            .is_none_or(|row| row.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn normalize_evidence_input(id: &str) -> String {
@@ -2811,7 +2988,7 @@ fn normalize_evidence_input(id: &str) -> String {
     if table.is_empty() || !table.bytes().all(|b| b.is_ascii_digit()) {
         return id.to_string();
     }
-    let mut compact = format!("ev:{}:{}:{}", preset_evidence_code(preset), run, table);
+    let mut compact = format!("{}:{}:{}", preset_evidence_code(preset), run, table);
     if parts.len() == 5 {
         let Some(row) = parts[4].strip_prefix("row") else {
             return id.to_string();
@@ -3550,16 +3727,21 @@ fn module_hint(text: &str) -> Option<String> {
         .next()
 }
 
+fn labeled_text_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("{key}=");
+    let pos = text.find(&needle)?;
+    let after = &text[pos + needle.len()..];
+    let end = next_attr_offset(after).unwrap_or(after.len());
+    let value = after[..end].trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
+    }
+}
+
 fn process_hint(text: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(
-            r#"\bprocess=([^=]+?)(?:\s+process=|\s+responsible-process=|\s+duration=|\s+pid=|\s+process-uid=|\s+system-cpu-percent=|\s+boolean=|\s+cpu-arch-name=|\s+event-count=)"#,
-        )
-        .unwrap()
-    });
-    re.captures(text)
-        .and_then(|cap| cap.get(1).map(|m| clean_token(m.as_str())))
+    labeled_text_value(text, "process").map(clean_token)
 }
 
 fn pid_hint(text: &str) -> Option<String> {
@@ -3570,13 +3752,9 @@ fn pid_hint(text: &str) -> Option<String> {
 }
 
 fn thread_hint(text: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(thread|queue)=?["']?([A-Za-z0-9_.$:/@<>\- ]{2,80})"#).unwrap()
-    });
-    re.captures_iter(text)
-        .filter_map(|cap| cap.get(2).map(|m| clean_token(m.as_str())))
-        .next()
+    labeled_text_value(text, "thread")
+        .or_else(|| labeled_text_value(text, "queue"))
+        .map(clean_token)
 }
 
 fn clean_token(token: &str) -> String {
@@ -3755,11 +3933,21 @@ fn short_thread(thread: Option<&str>, text: &str) -> String {
     }
     thread
         .map(|thread| {
+            let name = thread.split(" (").next().unwrap_or(thread).trim();
+            let tid = thread
+                .split("(0x")
+                .nth(1)
+                .and_then(|rest| rest.split(')').next())
+                .map(str::trim)
+                .filter(|tid| !tid.is_empty());
+            if let Some(tid) = tid {
+                return format!("{}@{}", name.replace(' ', "_"), tid);
+            }
             output::truncate_chars(
-                &thread
+                &name
                     .replace("com.apple.", "")
-                    .replace("com.deck.", "")
-                    .replace("Thread ", "T"),
+                    .replace("Thread ", "T")
+                    .replace(' ', "_"),
                 36,
             )
         })
@@ -4030,6 +4218,22 @@ mod tests {
     }
 
     #[test]
+    fn resolves_reused_backtrace_refs_without_duplicate_values() {
+        let xml = br#"<trace-query-result><row><thread id="2" fmt="Main Thread (0x1) (PerfProbe, pid: 1)"><tid id="3" fmt="0x1">1</tid></thread><weight id="4" fmt="1.00 ms">1000000</weight><tagged-backtrace id="5"><frame id="6" name="leaf" addr="0x1"><binary id="7" name="PerfProbe" path="/tmp/PerfProbe"/></frame><frame ref="6"/></tagged-backtrace></row><row><thread ref="2"/><weight ref="4"/><tagged-backtrace ref="5"/></row></trace-query-result>"#;
+        let rows = parse_rows(xml, 10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].flat_text.contains("thread=Main Thread"));
+        assert!(!rows[0].flat_text.contains("tid=0x1"));
+        assert!(rows[0]
+            .flat_text
+            .contains("stack=leaf [PerfProbe] < leaf [PerfProbe]"));
+        assert!(rows[1]
+            .flat_text
+            .contains("stack=leaf [PerfProbe] < leaf [PerfProbe]"));
+        assert!(!rows[1].flat_text.contains("weight=1000000"));
+    }
+
+    #[test]
     fn extracts_energy_process_hint() {
         let xml = br#"<trace-query-result><node><row><process id="2" fmt="Deck (7990)"><pid id="3" fmt="7990">7990</pid></process><duration id="7" fmt="551.45 ms">551446625</duration><system-cpu-percent id="49" fmt="77.6%">77.581604352</system-cpu-percent></row></node></trace-query-result>"#;
         let row = parse_rows(xml, 10).unwrap().remove(0);
@@ -4152,15 +4356,15 @@ mod tests {
             documentation: None,
             suggested_xpath: String::new(),
         };
-        assert_eq!(table_evidence_id(Preset::Cpu, &schema), "ev:c:2:7");
-        assert_eq!(row_evidence_id(Preset::Cpu, &schema, 99), "ev:c:2:7:99");
+        assert_eq!(table_evidence_id(Preset::Cpu, &schema), "c:2:7");
+        assert_eq!(row_evidence_id(Preset::Cpu, &schema, 99), "c:2:7:99");
         assert_eq!(
             normalize_evidence_input("ev:cpu:run2:table7:row99"),
-            "ev:c:2:7:99"
+            "c:2:7:99"
         );
         assert_eq!(
             normalize_evidence_input("ev:thread-state:run2:table7"),
-            "ev:ts:2:7"
+            "ts:2:7"
         );
     }
 

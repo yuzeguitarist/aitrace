@@ -19,7 +19,7 @@ pub enum Commands {
     /// Check Xcode/xctrace/cache/tmp prerequisites.
     Doctor {
         /// Output format.
-        #[arg(long, value_enum, default_value_t = OutputFormat::AiYaml)]
+        #[arg(long, value_enum, default_value_t = OutputFormat::AiCompact, hide = true)]
         format: OutputFormat,
     },
 
@@ -29,7 +29,7 @@ pub enum Commands {
         trace: PathBuf,
 
         /// Output format.
-        #[arg(long, value_enum, default_value_t = OutputFormat::AiYaml)]
+        #[arg(long, value_enum, default_value_t = OutputFormat::AiCompact, hide = true)]
         format: OutputFormat,
 
         /// Maximum schema rows to print.
@@ -38,6 +38,7 @@ pub enum Commands {
     },
 
     /// Build or refresh the local searchable index for useful tables.
+    #[command(hide = true)]
     Index {
         /// Path to an Instruments .trace bundle.
         trace: PathBuf,
@@ -55,7 +56,7 @@ pub enum Commands {
         force: bool,
 
         /// Output format.
-        #[arg(long, value_enum, default_value_t = OutputFormat::AiYaml)]
+        #[arg(long, value_enum, default_value_t = OutputFormat::AiCompact, hide = true)]
         format: OutputFormat,
 
         /// Safety cap for row extraction per table. Raw table XML is still stored.
@@ -101,7 +102,7 @@ pub enum Commands {
         no_auto_index: bool,
 
         /// Output format.
-        #[arg(long, value_enum, default_value_t = OutputFormat::AiYaml)]
+        #[arg(long, value_enum, default_value_t = OutputFormat::AiCompact, hide = true)]
         format: OutputFormat,
     },
 
@@ -139,11 +140,12 @@ pub enum Commands {
         no_auto_index: bool,
 
         /// Output format.
-        #[arg(long, value_enum, default_value_t = OutputFormat::AiYaml)]
+        #[arg(long, value_enum, default_value_t = OutputFormat::AiCompact, hide = true)]
         format: OutputFormat,
     },
 
     /// Search indexed rows by symbol/module/thread/regex.
+    #[command(hide = true)]
     Find {
         /// Path to an Instruments .trace bundle.
         trace: PathBuf,
@@ -181,7 +183,7 @@ pub enum Commands {
         no_auto_index: bool,
 
         /// Output format.
-        #[arg(long, value_enum, default_value_t = OutputFormat::AiYaml)]
+        #[arg(long, value_enum, default_value_t = OutputFormat::AiCompact, hide = true)]
         format: OutputFormat,
     },
 
@@ -210,7 +212,7 @@ pub enum Commands {
         no_auto_index: bool,
 
         /// Output format.
-        #[arg(long, value_enum, default_value_t = OutputFormat::AiYaml)]
+        #[arg(long, value_enum, default_value_t = OutputFormat::AiCompact, hide = true)]
         format: OutputFormat,
     },
 
@@ -235,11 +237,12 @@ pub enum Commands {
         no_auto_index: bool,
 
         /// Output format.
-        #[arg(long, value_enum, default_value_t = OutputFormat::AiYaml)]
+        #[arg(long, value_enum, default_value_t = OutputFormat::AiCompact, hide = true)]
         format: OutputFormat,
     },
 
     /// Export a selected XPath through xctrace. Debug escape hatch; not recommended for AI loops.
+    #[command(hide = true)]
     Export {
         /// Path to an Instruments .trace bundle.
         trace: PathBuf,
@@ -257,7 +260,6 @@ pub enum OutputFormat {
     /// Token-optimized structured output for agents. Keeps YAML shape but uses short keys.
     AiCompact,
     Json,
-    Md,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum, Serialize)]

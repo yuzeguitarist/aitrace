@@ -1,5 +1,5 @@
 use crate::cli::OutputFormat;
-use anyhow::{bail, Result};
+use anyhow::Result;
 use serde::Serialize;
 use serde_yaml::{Mapping, Value};
 
@@ -15,9 +15,6 @@ pub fn print<T: Serialize>(format: OutputFormat, value: &T) -> Result<()> {
         OutputFormat::Json => {
             println!("{}", serde_json::to_string_pretty(value)?);
         }
-        OutputFormat::Md => {
-            bail!("markdown output is planned but not implemented in v0.1. Use --format ai-yaml or --format json");
-        }
     }
     Ok(())
 }
@@ -30,7 +27,7 @@ pub fn yaml_char_len<T: Serialize>(value: &T) -> usize {
 
 pub fn char_len<T: Serialize>(format: OutputFormat, value: &T) -> usize {
     match format {
-        OutputFormat::AiYaml | OutputFormat::Md => yaml_char_len(value),
+        OutputFormat::AiYaml => yaml_char_len(value),
         OutputFormat::AiCompact => serde_yaml::to_value(value)
             .map(|value| {
                 serde_yaml::to_string(&compact_value(value))
@@ -67,6 +64,12 @@ fn compact_value_inner(value: Value, trace: Option<&str>) -> Value {
                 let key_name = key.as_str().map(ToString::to_string);
                 let value = if key_name.as_deref() == Some("next") {
                     compact_string_value(value, trace, evidence.as_deref())
+                } else if matches!(key_name.as_deref(), Some("kind") | Some("v")) {
+                    compact_kind_value(value)
+                } else if key_name.as_deref() == Some("thread") {
+                    compact_thread_value(value)
+                } else if key_name.as_deref() == Some("schemas") {
+                    compact_schema_table(value)
                 } else {
                     compact_value_inner(value, trace)
                 };
@@ -76,6 +79,8 @@ fn compact_value_inner(value: Value, trace: Option<&str>) -> Value {
                 };
                 out.insert(key, value);
             }
+            remove_duplicate_value(&mut out, "ti", "sym");
+            remove_duplicate_value(&mut out, "s", "ms");
             Value::Mapping(out)
         }
         Value::Sequence(values) => Value::Sequence(
@@ -88,7 +93,94 @@ fn compact_value_inner(value: Value, trace: Option<&str>) -> Value {
     }
 }
 
+fn compact_schema_table(value: Value) -> Value {
+    let Value::Sequence(rows) = value else {
+        return value;
+    };
+    let mut table = String::from("r|i|s|n");
+    for row in rows {
+        let Value::Mapping(row) = row else {
+            return Value::Sequence(Vec::new());
+        };
+        let mut fields = Vec::new();
+        for key in ["r", "i", "s", "n"] {
+            let value = row
+                .get(Value::String(key.to_string()))
+                .map(yaml_scalar_text)
+                .unwrap_or_default();
+            fields.push(
+                value
+                    .replace('|', "\\|")
+                    .replace('\t', " ")
+                    .replace('\n', "\\n"),
+            );
+        }
+        table.push('\n');
+        table.push_str(&fields.join("|"));
+    }
+    Value::String(table)
+}
+
+fn yaml_scalar_text(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::Bool(value) => value.to_string(),
+        Value::Number(value) => value.to_string(),
+        Value::String(value) => value.clone(),
+        other => serde_yaml::to_string(other).unwrap_or_default(),
+    }
+}
+
+fn remove_duplicate_value(mapping: &mut Mapping, primary: &str, duplicate: &str) {
+    let duplicate_key = Value::String(duplicate.to_string());
+    let should_remove = mapping
+        .get(Value::String(primary.to_string()))
+        .zip(mapping.get(&duplicate_key))
+        .is_some_and(|(primary, duplicate)| primary == duplicate);
+    if should_remove {
+        mapping.remove(&duplicate_key);
+    }
+}
+
+fn compact_thread_value(value: Value) -> Value {
+    let Value::String(text) = value else {
+        return value;
+    };
+    if text.to_ascii_lowercase().contains("main thread") {
+        return Value::String("main".to_string());
+    }
+    let name = text.split(" (").next().unwrap_or(&text).trim();
+    if let Some(tid) = text
+        .split("(0x")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .map(str::trim)
+        .filter(|tid| !tid.is_empty())
+    {
+        return Value::String(format!("{}@{}", name.replace(' ', "_"), tid));
+    }
+    Value::String(text)
+}
+
+fn compact_kind_value(value: Value) -> Value {
+    let Value::String(text) = value else {
+        return value;
+    };
+    let Some(rest) = text.strip_prefix("aitrace.") else {
+        return Value::String(text);
+    };
+    Value::String(rest.strip_suffix(".v1").unwrap_or(rest).replace('.', "-"))
+}
+
 fn compact_string_value(value: Value, trace: Option<&str>, evidence: Option<&str>) -> Value {
+    if let Value::Sequence(values) = value {
+        return Value::Sequence(
+            values
+                .into_iter()
+                .map(|value| compact_string_value(value, trace, evidence))
+                .collect(),
+        );
+    }
     let Value::String(text) = value else {
         return value;
     };
@@ -232,6 +324,26 @@ mod tests {
     struct NestedFinding {
         evidence: &'static str,
         next: &'static str,
+    }
+
+    #[test]
+    fn compact_output_uses_tables_and_sequence_command_placeholders() {
+        let value = serde_yaml::from_str::<Value>(
+            r#"
+trace: fixtures/cpu.trace
+schemas:
+- r: '1'
+  i: 14
+  s: time-profile
+next:
+- aitrace drill fixtures/cpu.trace c:1:14:6
+"#,
+        )
+        .unwrap();
+        let compact = serde_yaml::to_string(&compact_value(value)).unwrap();
+        assert!(compact.contains("sch: |-"));
+        assert!(compact.contains("r|i|s|n"));
+        assert!(compact.contains("- aitrace drill $TRACE c:1:14:6"));
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-pub const PARSER_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-perf16");
+pub const PARSER_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-perf20");
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CacheInfo {
@@ -732,11 +732,28 @@ fn row_from_sql(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedRow> {
 }
 
 pub(crate) fn is_obvious_system_row(row: &IndexedRow) -> bool {
+    if let Some(pos) = row.flat_text.find("stack=") {
+        let has_non_system_binary = row.flat_text[pos + "stack=".len()..]
+            .split(" < ")
+            .filter_map(|frame| {
+                let frame = frame.trim();
+                if !frame.ends_with(']') {
+                    return None;
+                }
+                frame
+                    .rfind(" [")
+                    .map(|start| frame[start + 2..frame.len() - 1].trim())
+            })
+            .any(|binary| !is_system_binary(binary));
+        if has_non_system_binary {
+            return false;
+        }
+    }
+
     let joined = format!(
-        "{} {} {}",
+        "{} {}",
         row.symbol_hint.as_deref().unwrap_or(""),
-        row.module_hint.as_deref().unwrap_or(""),
-        row.flat_text
+        row.module_hint.as_deref().unwrap_or("")
     )
     .to_ascii_lowercase();
 
@@ -755,4 +772,17 @@ pub(crate) fn is_obvious_system_row(row: &IndexedRow) -> bool {
     ];
 
     NEEDLES.iter().any(|needle| joined.contains(needle))
+}
+
+fn is_system_binary(binary: &str) -> bool {
+    let lower = binary.to_ascii_lowercase();
+    lower == "dyld"
+        || lower == "foundation"
+        || lower == "corefoundation"
+        || lower == "swiftui"
+        || lower.starts_with("libsystem_")
+        || lower.starts_with("libswift")
+        || lower.starts_with("libobjc")
+        || lower.starts_with("libdispatch")
+        || lower.starts_with("apple")
 }

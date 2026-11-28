@@ -41,3 +41,6 @@ tmp/
 .DS_Store
 ._*
 Thumbs.db
+
+# Generated local Instruments fixtures
+fixtures/PerfProbe

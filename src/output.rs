@@ -70,6 +70,8 @@ fn compact_value_inner(value: Value, trace: Option<&str>) -> Value {
                     compact_thread_value(value)
                 } else if key_name.as_deref() == Some("schemas") {
                     compact_schema_table(value)
+                } else if matches!(key_name.as_deref(), Some("findings") | Some("matches")) {
+                    compact_finding_table(value, trace)
                 } else {
                     compact_value_inner(value, trace)
                 };
@@ -184,6 +186,134 @@ fn compress_index_list(indices: &[usize]) -> String {
         pos += 1;
     }
     out
+}
+
+fn compact_finding_table(value: Value, trace: Option<&str>) -> Value {
+    let Value::Sequence(rows) = value else {
+        return value;
+    };
+    if rows.is_empty() {
+        return Value::Sequence(rows);
+    }
+    if rows.iter().any(|row| !row.is_mapping()) {
+        return Value::Sequence(rows);
+    }
+
+    let columns = [
+        ("id", "i"),
+        ("severity", "sev"),
+        ("title", "ti"),
+        ("symbol", "sym"),
+        ("module", "mod"),
+        ("thread", "th"),
+        ("score", "s"),
+        ("percent_hint", "pct"),
+        ("time_ms_hint", "ms"),
+        ("schema", "sch"),
+        ("evidence", "ev"),
+        ("excerpt", "ex"),
+        ("next", "nx"),
+    ];
+    let present = columns
+        .iter()
+        .filter(|(key, _)| {
+            rows.iter().any(|row| {
+                row.as_mapping()
+                    .and_then(|row| row.get(Value::String((*key).to_string())))
+                    .is_some_and(|value| !yaml_scalar_text(value).is_empty())
+            })
+        })
+        .collect::<Vec<_>>();
+    let uniform_value = |key: &str| -> Option<String> {
+        let mut values = rows.iter().filter_map(|row| {
+            row.as_mapping()
+                .and_then(|row| row.get(Value::String(key.to_string())))
+                .map(yaml_scalar_text)
+        });
+        let first = values.next()?;
+        (!first.is_empty() && values.all(|value| value == first)).then_some(first)
+    };
+    let mut metadata = Vec::new();
+    let mut present = present;
+    if let Some(schema) = uniform_value("schema") {
+        metadata.push(format!("sch={}", escape_schema_table_field(&schema)));
+        present.retain(|(key, _)| *key != "schema");
+    }
+    let symbol_is_title = rows.iter().all(|row| {
+        let row = row.as_mapping().expect("validated finding row");
+        let symbol = row
+            .get(Value::String("symbol".to_string()))
+            .map(yaml_scalar_text)
+            .unwrap_or_default();
+        let title = row
+            .get(Value::String("title".to_string()))
+            .map(yaml_scalar_text)
+            .unwrap_or_default();
+        !symbol.is_empty() && symbol == title
+    });
+    if symbol_is_title {
+        present.retain(|(key, _)| *key != "symbol");
+    }
+    let time_is_score = rows.iter().all(|row| {
+        let row = row.as_mapping().expect("validated finding row");
+        let score = row
+            .get(Value::String("score".to_string()))
+            .map(yaml_scalar_text)
+            .unwrap_or_default();
+        let time_ms = row
+            .get(Value::String("time_ms_hint".to_string()))
+            .map(yaml_scalar_text)
+            .unwrap_or_default();
+        !time_ms.is_empty() && numeric_text_eq(&score, &time_ms)
+    });
+    if time_is_score {
+        present.retain(|(key, _)| *key != "time_ms_hint");
+    }
+    let mut table = metadata.join("\n");
+    if !table.is_empty() {
+        table.push('\n');
+    }
+    table.push_str(
+        &present
+            .iter()
+            .map(|(_, short)| *short)
+            .collect::<Vec<_>>()
+            .join("|"),
+    );
+    for row in rows {
+        let row = row.as_mapping().expect("validated finding row");
+        table.push('\n');
+        let fields = present
+            .iter()
+            .map(|(key, _)| {
+                let value = row
+                    .get(Value::String((*key).to_string()))
+                    .map(yaml_scalar_text)
+                    .unwrap_or_default();
+                let value = if *key == "next" {
+                    let evidence = row
+                        .get(Value::String("evidence".to_string()))
+                        .map(yaml_scalar_text);
+                    match compact_string_value(Value::String(value), trace, evidence.as_deref()) {
+                        Value::String(value) => value,
+                        _ => String::new(),
+                    }
+                } else {
+                    value
+                };
+                escape_schema_table_field(&value)
+            })
+            .collect::<Vec<_>>();
+        table.push_str(&fields.join("|"));
+    }
+    Value::String(table)
+}
+
+fn numeric_text_eq(left: &str, right: &str) -> bool {
+    match (left.parse::<f64>(), right.parse::<f64>()) {
+        (Ok(left), Ok(right)) => (left - right).abs() < 0.000_001,
+        _ => left == right,
+    }
 }
 
 fn yaml_scalar_text(value: &Value) -> String {
@@ -338,7 +468,7 @@ pub fn truncate_chars(input: &str, budget: usize) -> String {
 
     let keep = budget.saturating_sub(32);
     let mut out = input.chars().take(keep).collect::<String>();
-    out.push_str("… [truncated]");
+    out.push('…');
     out
 }
 
@@ -414,6 +544,36 @@ next:
     }
 
     #[test]
+    fn compact_output_compacts_findings_as_pipe_table() {
+        let value = serde_yaml::from_str::<Value>(
+            r#"
+findings:
+- id: network.hotspot.1
+  severity: low
+  title: code (863)
+  score: 140.5
+  schema: NetworkConnectionStats
+  evidence: n:1:18:1
+  excerpt: conn=tcp4 in=687 Bytes
+- id: network.hotspot.2
+  severity: low
+  title: devin-remote
+  score: 31.1
+  schema: NetworkConnectionStats
+  evidence: n:1:18:2
+  excerpt: conn=tcp4 in=598 Bytes
+"#,
+        )
+        .unwrap();
+        let compact = serde_yaml::to_string(&compact_value(value)).unwrap();
+        assert!(compact.contains("f: |-"));
+        assert!(compact.contains("sch=NetworkConnectionStats"));
+        assert!(compact.contains("i|sev|ti|s|ev|ex"));
+        assert!(compact.contains("network.hotspot.1|low|code (863)|140.5"));
+        assert!(!compact.contains("percent_hint"));
+    }
+
+    #[test]
     fn compact_output_compacts_nested_commands_with_placeholders() {
         let probe = NestedProbe {
             trace: "/tmp/Long Example.trace",
@@ -426,8 +586,8 @@ next:
             serde_yaml::to_string(&compact_value(serde_yaml::to_value(&probe).unwrap())).unwrap();
         let verbose = serde_yaml::to_string(&probe).unwrap();
         assert!(compact.contains("f:"));
-        assert!(compact.contains("ev: ev:c:1:2:3"));
-        assert!(compact.contains("nx: aitrace drill $TRACE $EV --depth 8 --budget 1000"));
+        assert!(compact.contains("ev:c:1:2:3"));
+        assert!(compact.contains("aitrace drill $TRACE $EV --depth 8 --budget 1000"));
         assert!(compact.len() * 100 / verbose.len() < 75);
     }
 }

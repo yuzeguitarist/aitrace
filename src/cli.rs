@@ -353,6 +353,9 @@ impl Preset {
                 "time profiler",
                 "sample",
                 "call tree",
+                "activity-monitor-process",
+                "sysmon-process",
+                "sysmon-system",
             ],
             Preset::CpuCounters => &[
                 "countermetric",
@@ -417,6 +420,8 @@ impl Preset {
                 "virtual-memory",
                 "memory",
                 "regions",
+                "activity-monitor-process",
+                "sysmon-process",
             ],
             Preset::Poi => &[
                 "global-poi-layout",

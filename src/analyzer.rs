@@ -1155,10 +1155,13 @@ fn matching_schemas(schemas: &[SchemaRef], preset: Preset) -> Vec<&SchemaRef> {
             return primary;
         }
 
-        return schemas
+        let time_samples = schemas
             .iter()
             .filter(|schema| schema.schema_name.eq_ignore_ascii_case("time-sample"))
-            .collect();
+            .collect::<Vec<_>>();
+        if !time_samples.is_empty() {
+            return time_samples;
+        }
     }
 
     if preset == Preset::Memory {
@@ -1217,6 +1220,14 @@ fn matching_schemas(schemas: &[SchemaRef], preset: Preset) -> Vec<&SchemaRef> {
             .iter()
             .filter(|schema| is_primary_network_schema(&schema.schema_name))
             .collect::<Vec<_>>(),
+        Preset::Oslog => schemas
+            .iter()
+            .filter(|schema| is_primary_oslog_schema(&schema.schema_name))
+            .collect::<Vec<_>>(),
+        Preset::Poi => schemas
+            .iter()
+            .filter(|schema| is_primary_poi_schema(&schema.schema_name))
+            .collect::<Vec<_>>(),
         Preset::Gpu => schemas
             .iter()
             .filter(|schema| is_primary_gpu_schema(&schema.schema_name))
@@ -1255,6 +1266,15 @@ fn matching_schemas(schemas: &[SchemaRef], preset: Preset) -> Vec<&SchemaRef> {
         .collect()
 }
 
+fn is_primary_oslog_schema(schema_name: &str) -> bool {
+    schema_name.eq_ignore_ascii_case("os-log")
+}
+
+fn is_primary_poi_schema(schema_name: &str) -> bool {
+    let name = schema_name.to_ascii_lowercase();
+    name == "ossignpostintervals" || name == "pointsofinterestevents"
+}
+
 fn is_primary_file_schema(schema_name: &str) -> bool {
     matches!(
         schema_name.to_ascii_lowercase().as_str(),
@@ -1276,10 +1296,13 @@ fn is_primary_network_schema(schema_name: &str) -> bool {
 fn is_primary_gpu_schema(schema_name: &str) -> bool {
     let name = schema_name.to_ascii_lowercase();
     name.contains("command-buffer-completed")
+        || name.contains("command-buffer-submissions")
         || name.contains("gpu-intervals")
+        || name.contains("gpu-state-intervals")
         || name.contains("gpu-execution-points")
-        || name.contains("shader-profiler")
+        || (name.contains("shader-profiler") && !name.contains("shader-list"))
         || name.contains("gpu-counter")
+        || name.contains("driver-event")
         || name.contains("resource-allocations")
         || name.contains("current-allocated-size")
         || name.contains("application-intervals")
@@ -1299,7 +1322,11 @@ fn is_primary_audio_schema(schema_name: &str) -> bool {
 
 fn is_primary_concurrency_schema(schema_name: &str) -> bool {
     let name = schema_name.to_ascii_lowercase();
-    (name.starts_with("swifttask") || name.starts_with("swiftactor")) && !name.contains("count")
+    (name.starts_with("swifttask")
+        || name.starts_with("swiftactor")
+        || name.starts_with("swiftconcurrecy")
+        || name.starts_with("swiftconcurrency"))
+        && !name.contains("count")
 }
 
 fn is_primary_data_schema(schema_name: &str) -> bool {
@@ -1485,13 +1512,12 @@ fn available_views(schemas: &[SchemaRef]) -> Vec<String> {
 
 fn prioritize_views_for_trace(mut views: Vec<String>, template: Option<&str>) -> Vec<String> {
     let priority = match template {
-        Some("Activity Monitor") => &["energy", "health", "memory", "file", "network"][..],
+        Some("Activity Monitor") => &["energy", "health", "memory", "cpu", "diagnostics"][..],
         Some("Allocations") | Some("Game Memory") | Some("Leaks") => {
             &["memory", "cpu", "diagnostics", "thread-state"][..]
         }
-        Some("Animation Hitches") | Some("SwiftUI") => {
-            &["animation", "ui", "gpu", "cpu", "thread-state"][..]
-        }
+        Some("Animation Hitches") => &["animation", "ui", "gpu", "cpu", "thread-state"][..],
+        Some("SwiftUI") => &["ui", "animation", "cpu", "thread-state", "diagnostics"][..],
         Some("App Launch") => &["launch", "file", "cpu", "thread-state", "diagnostics"][..],
         Some("Audio System Trace") => &["audio", "cpu", "thread-state", "diagnostics", "oslog"][..],
         Some("CPU Counters") | Some("CPU Profiler") => {
@@ -1722,6 +1748,11 @@ fn flatten_xml_row(row: &XmlNode, refs: &HashMap<String, String>, columns: &[Str
     let mut parts = xml_attr_parts(row, &["id", "ref"]);
     for (index, child) in row.children.iter().enumerate() {
         let value = canonical_xml_node(child, refs);
+        let value = if child.name == "thread" {
+            compact_thread_display(&value)
+        } else {
+            value
+        };
         if value.is_empty() {
             continue;
         }
@@ -1959,7 +1990,14 @@ fn indexed_row_from_parsed(
 ) -> IndexedRow {
     let percent_hint = max_percent(&flat_text);
     let time_ms_hint = max_time_ms(&flat_text);
-    let score = score_row_for_preset(preset, &flat_text, percent_hint, time_ms_hint, row_index);
+    let score = score_row_for_preset(
+        preset,
+        &schema.schema_name,
+        &flat_text,
+        percent_hint,
+        time_ms_hint,
+        row_index,
+    );
     IndexedRow {
         evidence_id,
         preset: preset.as_str().to_string(),
@@ -2024,7 +2062,7 @@ fn cpu_findings_from_rows(
             title: row.symbol.clone(),
             symbol: Some(row.symbol),
             module: row.module,
-            thread: row.thread,
+            thread: row.thread.as_deref().map(compact_thread_display),
             score: row.total_weight,
             percent_hint: None,
             time_ms_hint: if row.unit == "ms" {
@@ -2036,10 +2074,9 @@ fn cpu_findings_from_rows(
             evidence: row.first_evidence.clone(),
             excerpt: output::truncate_chars(
                 &format!(
-                    "cpu={} samples={} rep={}",
+                    "cpu={} samples={}",
                     format_cpu_weight(row.total_weight, row.unit),
-                    row.sample_count,
-                    row.first_excerpt
+                    row.sample_count
                 ),
                 excerpt_budget.max(96),
             ),
@@ -2083,7 +2120,7 @@ fn thread_state_findings_from_rows(
         let key = format!("{}|{}", state, row.thread_hint.as_deref().unwrap_or(""));
         let entry = aggs.entry(key).or_insert_with(|| ThreadStateAgg {
             state,
-            thread: row.thread_hint.clone(),
+            thread: row.thread_hint.as_deref().map(compact_thread_display),
             total_ms: 0.0,
             max_ms: 0.0,
             samples: 0,
@@ -2815,6 +2852,19 @@ fn trim_summary_to_budget(output: &mut SummaryOutput, budget: usize, format: Out
             "aitrace inspect {}",
             shell_quote(Path::new(&output.trace))
         )];
+    } else {
+        output.next_commands = output
+            .findings
+            .iter()
+            .take(3)
+            .map(|finding| {
+                format!(
+                    "aitrace drill {} {} --budget 1000",
+                    shell_quote(Path::new(&output.trace)),
+                    finding.evidence
+                )
+            })
+            .collect();
     }
 }
 
@@ -3125,10 +3175,12 @@ fn finding_from_row(
         Preset::Launch => keyed_excerpt(
             &row.flat_text,
             &[
+                ("type", "type"),
                 ("duration", "dur"),
+                ("library", "lib"),
+                ("path", "path"),
                 ("phase", "phase"),
                 ("activity", "activity"),
-                ("process", "proc"),
             ],
         ),
         _ => row.flat_text.clone(),
@@ -3139,7 +3191,7 @@ fn finding_from_row(
         title,
         symbol: row.symbol_hint.clone(),
         module: row.module_hint.clone(),
-        thread: row.thread_hint.clone(),
+        thread: row.thread_hint.as_deref().map(compact_thread_display),
         score,
         percent_hint: row.percent_hint,
         time_ms_hint: row.time_ms_hint,
@@ -3508,6 +3560,7 @@ fn score_row(percent: Option<f64>, time_ms: Option<f64>, row_index: usize) -> f6
 
 fn score_row_for_preset(
     preset: Preset,
+    schema_name: &str,
     text: &str,
     percent: Option<f64>,
     time_ms: Option<f64>,
@@ -3520,7 +3573,7 @@ fn score_row_for_preset(
         Preset::Health => health_score(text, percent, time_ms).unwrap_or(base),
         Preset::CpuCounters => counter_score(text).unwrap_or(base),
         Preset::ThreadState => time_ms.unwrap_or(base),
-        Preset::Poi => time_ms.unwrap_or(base),
+        Preset::Poi => signpost_score(schema_name, text).unwrap_or_else(|| time_ms.unwrap_or(base)),
         Preset::Ui => ui_score(text, percent, time_ms).unwrap_or(base),
         Preset::Network => network_score(text).unwrap_or(base),
         Preset::Energy => energy_score(text).unwrap_or(base),
@@ -3567,7 +3620,11 @@ fn symbol_hint_for_preset(preset: Preset, text: &str) -> Option<String> {
         Preset::Power => {
             first_attr(text, &["process", "metric", "name"]).or_else(|| symbol_hint(text))
         }
-        Preset::Launch => first_attr(text, &["process", "name"]).or_else(|| symbol_hint(text)),
+        Preset::Launch => first_attr(
+            text,
+            &["type", "description", "library", "path", "process", "name"],
+        )
+        .or_else(|| symbol_hint(text)),
         _ => symbol_hint(text).map(|symbol| normalize_swift_symbol(&symbol)),
     }
 }
@@ -3733,6 +3790,17 @@ fn file_excerpt(text: &str) -> String {
     } else {
         parts.join(" ")
     }
+}
+
+fn signpost_score(schema_name: &str, text: &str) -> Option<f64> {
+    if schema_name.eq_ignore_ascii_case("OSSignpostIntervals") {
+        let duration = unit_number(text, "duration")
+            .map(|(value, _)| value)
+            .unwrap_or(0.0);
+        let named = first_attr(text, &["name", "signpost-name"]).is_some();
+        return Some(duration + if named { 10.0 } else { 0.0 });
+    }
+    None
 }
 
 fn network_score(text: &str) -> Option<f64> {
@@ -4513,6 +4581,18 @@ fn pid_hint(text: &str) -> Option<String> {
         .and_then(|cap| cap.get(1).map(|m| format!("pid {}", m.as_str())))
 }
 
+fn compact_thread_display(thread: &str) -> String {
+    if thread.to_ascii_lowercase().starts_with("main thread") {
+        return "main".to_string();
+    }
+    if let Some(start) = thread.find("(0x") {
+        if let Some(end) = thread[start + 1..].find(')') {
+            return thread[start + 1..start + 1 + end].to_string();
+        }
+    }
+    output::truncate_chars(thread, 48)
+}
+
 fn thread_hint(text: &str) -> Option<String> {
     labeled_text_value(text, "thread")
         .or_else(|| labeled_text_value(text, "queue"))
@@ -4993,7 +5073,7 @@ mod tests {
         let xml = br#"<trace-query-result><row><thread id="2" fmt="Main Thread (0x1) (PerfProbe, pid: 1)"><tid id="3" fmt="0x1">1</tid></thread><weight id="4" fmt="1.00 ms">1000000</weight><tagged-backtrace id="5"><frame id="6" name="leaf" addr="0x1"><binary id="7" name="PerfProbe" path="/tmp/PerfProbe"/></frame><frame ref="6"/></tagged-backtrace></row><row><thread ref="2"/><weight ref="4"/><tagged-backtrace ref="5"/></row></trace-query-result>"#;
         let rows = parse_rows(xml, 10).unwrap();
         assert_eq!(rows.len(), 2);
-        assert!(rows[0].flat_text.contains("thread=Main Thread"));
+        assert!(rows[0].flat_text.contains("thread=main"));
         assert!(!rows[0].flat_text.contains("tid=0x1"));
         assert!(rows[0]
             .flat_text

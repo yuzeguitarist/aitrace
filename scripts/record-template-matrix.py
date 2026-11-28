@@ -12,12 +12,15 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "fixtures"
 OUT = FIXTURES / "template-matrix"
 PROBE = FIXTURES / "PerfProbe"
+UI_PROBE = FIXTURES / "UiProbe.app" / "Contents" / "MacOS" / "UiProbe"
+AUDIO_PROBE = FIXTURES / "AudioProbe"
 AITRACE = ROOT / "target" / "debug" / "aitrace"
 
 TEMPLATES = [
@@ -80,20 +83,72 @@ def slug(template: str) -> str:
 
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
-    compile_cmd = [
-        "swiftc",
-        "-O",
-        "-swift-version",
-        "5",
-        "-o",
-        str(PROBE),
-        str(FIXTURES / "PerfProbe.swift"),
-    ]
-    subprocess.run(compile_cmd, check=True)
+    subprocess.run(
+        [
+            "swiftc",
+            "-O",
+            "-swift-version",
+            "5",
+            "-o",
+            str(PROBE),
+            str(FIXTURES / "PerfProbe.swift"),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "swiftc",
+            "-O",
+            "-swift-version",
+            "5",
+            "-parse-as-library",
+            "-o",
+            str(UI_PROBE),
+            str(FIXTURES / "UiProbe.swift"),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "swiftc",
+            "-O",
+            "-swift-version",
+            "5",
+            "-o",
+            str(AUDIO_PROBE),
+            str(FIXTURES / "AudioProbe.swift"),
+        ],
+        check=True,
+    )
+    app = FIXTURES / "UiProbe.app"
+    macos = app / "Contents" / "MacOS"
+    macos.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(FIXTURES / "UiProbe", macos / "UiProbe")
+    (app / "Contents" / "Info.plist").write_text("""<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\"><dict>
+<key>CFBundleExecutable</key><string>UiProbe</string>
+<key>CFBundleIdentifier</key><string>dev.aitrace.UiProbe</string>
+<key>CFBundleName</key><string>UiProbe</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSMinimumSystemVersion</key><string>13.0</string>
+<key>NSPrincipalClass</key><string>NSApplication</string>
+</dict></plist>
+""")
+    subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=False, stdout=subprocess.DEVNULL)
     subprocess.run(["cargo", "build"], cwd=ROOT, check=True)
 
+    requested = {arg.lower() for arg in sys.argv[1:]}
+    templates = [
+        template
+        for template in TEMPLATES
+        if not requested or template.lower() in requested or slug(template) in requested
+    ]
+    ui_templates = {"Animation Hitches", "App Launch", "Game Performance Overview", "SwiftUI"}
+
     report = []
-    for template in TEMPLATES:
+    for template in templates:
         name = slug(template)
         trace = OUT / f"{name}.trace"
         shutil.rmtree(trace, ignore_errors=True)
@@ -113,6 +168,8 @@ def main() -> None:
             str(PROBE),
             "2.5",
         ]
+        probe = AUDIO_PROBE if template == "Audio System Trace" else UI_PROBE if template in ui_templates else PROBE
+        cmd[cmd.index(str(PROBE))] = str(probe)
         started = time.time()
         rc, record_log = run(cmd, timeout=35)
         elapsed = round(time.time() - started, 2)

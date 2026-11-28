@@ -47,3 +47,6 @@ fixtures/PerfProbe
 
 # Generated template matrix recordings and reports
 fixtures/template-matrix/
+fixtures/UiProbe
+fixtures/UiProbe.app/
+fixtures/AudioProbe

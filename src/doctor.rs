@@ -1,4 +1,4 @@
-use crate::cli::OutputFormat;
+use crate::cli::{OutputFormat, Preset};
 use crate::output;
 use crate::{cache, xctrace};
 use anyhow::Result;
@@ -75,18 +75,13 @@ pub fn run(format: OutputFormat) -> Result<()> {
             "ok"
         },
         checks,
-        supported_presets: vec![
-            "overview",
-            "cpu",
-            "cpu-counters",
-            "thread-state",
-            "poi",
-            "diagnostics",
-            "energy",
-            "hangs",
-            "memory",
-            "oslog",
-        ],
+        supported_presets: std::iter::once("overview")
+            .chain(
+                Preset::all_index_presets()
+                    .iter()
+                    .map(|preset| preset.as_str()),
+            )
+            .collect(),
         notes: vec![
             "stdout is reserved for structured results; xctrace noise is compacted into normalized errors".to_string(),
             "set AITRACE_CACHE_DIR to override the default macOS cache directory".to_string(),

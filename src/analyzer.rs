@@ -373,7 +373,7 @@ pub fn summary(
         findings_from_rows(preset, &trace, rows, budget / limit.max(1).max(2))
     };
     let indexed_rows = cache::row_count_scoped(&conn, Some(preset), resolved_run.as_deref())?;
-    let output = SummaryOutput {
+    let mut output = SummaryOutput {
         kind: "aitrace.summary.v1",
         trace: trace.display().to_string(),
         preset: preset.as_str().to_string(),
@@ -405,6 +405,7 @@ pub fn summary(
             .collect(),
         findings,
     };
+    trim_summary_to_budget(&mut output, budget, format);
     output::print(format, &output)
 }
 
@@ -427,27 +428,23 @@ pub fn diagnose(
     };
     let (conn, _, resolved_run) =
         ensure_index_for(&trace, Some(Preset::Cpu), no_auto_index, run_filter)?;
-    let rows = cache::load_rows_for_preset(
+    let unfiltered_rows = cache::load_rows_for_preset(
         &conn,
         Preset::Cpu,
         resolved_run.as_deref(),
         target.as_deref(),
         None,
-        hide_system,
+        false,
         250_000,
     )?;
-    let mix_rows = if hide_system {
-        cache::load_rows_for_preset(
-            &conn,
-            Preset::Cpu,
-            resolved_run.as_deref(),
-            target.as_deref(),
-            None,
-            false,
-            250_000,
-        )?
+    let mix = cpu_mix_line(&unfiltered_rows);
+    let rows = if hide_system {
+        unfiltered_rows
+            .into_iter()
+            .filter(|row| !cache::is_obvious_system_row(row))
+            .collect::<Vec<_>>()
     } else {
-        rows.clone()
+        unfiltered_rows
     };
     let indexed_rows = cache::row_count_scoped(&conn, Some(Preset::Cpu), resolved_run.as_deref())?;
     let aggs = cpu_aggs_from_rows(rows.iter());
@@ -513,7 +510,7 @@ pub fn diagnose(
         run: resolved_run,
         target,
         rows: indexed_rows,
-        mix: cpu_mix_line(&mix_rows),
+        mix,
         rca,
         top,
         main,
@@ -522,7 +519,7 @@ pub fn diagnose(
         ev,
         next,
     };
-    trim_diagnose_to_budget(&mut output, budget);
+    trim_diagnose_to_budget(&mut output, budget, format);
     output::print(format, &output)
 }
 
@@ -618,13 +615,13 @@ pub fn find(
         rows,
         budget / limit.max(1).max(2),
     );
-    let output = FindOutput {
+    let mut output = FindOutput {
         kind: "aitrace.find.v1",
         trace: trace.display().to_string(),
         query,
         next_commands: findings
             .iter()
-            .take(5)
+            .take(1)
             .map(|f| {
                 format!(
                     "aitrace drill {} {} --budget 1000",
@@ -635,6 +632,7 @@ pub fn find(
             .collect(),
         matches: findings,
     };
+    trim_find_to_budget(&mut output, budget, format);
     output::print(format, &output)
 }
 
@@ -649,7 +647,7 @@ pub fn drill(
 ) -> Result<()> {
     let (conn, _, _) = ensure_index_for(&trace, Some(preset), no_auto_index, None)?;
     let evidence = if id.starts_with("ev:") {
-        id.clone()
+        normalize_evidence_input(&id)
     } else {
         resolve_finding_id(&conn, preset, &trace, &id)?
     };
@@ -678,7 +676,7 @@ pub fn drill(
         ]
     });
 
-    let output = DrillOutput {
+    let mut output = DrillOutput {
         kind: "aitrace.drill.v1",
         trace: trace.display().to_string(),
         id,
@@ -693,6 +691,7 @@ pub fn drill(
             depth
         )],
     };
+    trim_drill_to_budget(&mut output, budget, format);
     output::print(format, &output)
 }
 
@@ -705,6 +704,7 @@ pub fn raw(
     format: OutputFormat,
 ) -> Result<()> {
     let (conn, _, _) = ensure_index_for(&trace, None, no_auto_index, None)?;
+    let evidence = normalize_evidence_input(&evidence);
     let raw = cache::raw_fragment(&conn, &evidence)?;
     let row = cache::row_by_evidence(&conn, &evidence)?;
     let nearby = if context > 0 {
@@ -733,7 +733,7 @@ pub fn raw(
         bail!("evidence not found in index: {evidence}");
     };
 
-    let output = RawOutput {
+    let mut output = RawOutput {
         kind: "aitrace.raw.v1",
         trace: trace.display().to_string(),
         evidence,
@@ -741,6 +741,7 @@ pub fn raw(
         text,
         nearby,
     };
+    trim_raw_to_budget(&mut output, budget, format);
     output::print(format, &output)
 }
 
@@ -1357,6 +1358,8 @@ fn parse_rows(xml: &[u8], limit: usize) -> Result<Vec<ParsedRow>> {
     let mut row_index = 0usize;
     let mut refs = HashMap::<String, String>::new();
     let mut element_stack = Vec::<String>::new();
+    let mut merge_next_text = false;
+    let mut last_text_element = None::<String>;
 
     loop {
         match reader.read_event_into(&mut buf)? {
@@ -1367,6 +1370,8 @@ fn parse_rows(xml: &[u8], limit: usize) -> Result<Vec<ParsedRow>> {
                 current_text.clear();
                 element_stack.clear();
                 element_stack.push("row".to_string());
+                merge_next_text = false;
+                last_text_element = None;
                 append_attrs_text(&mut current_text, &e, &mut refs);
             }
             Event::Empty(e) if e.name().as_ref() == b"row" && !in_row => {
@@ -1384,36 +1389,64 @@ fn parse_rows(xml: &[u8], limit: usize) -> Result<Vec<ParsedRow>> {
             Event::Start(e) if in_row => {
                 row_depth += 1;
                 element_stack.push(String::from_utf8_lossy(e.name().as_ref()).into_owned());
+                merge_next_text = false;
+                last_text_element = None;
                 append_attrs_text(&mut current_text, &e, &mut refs);
             }
             Event::Empty(e) if in_row => {
+                merge_next_text = false;
+                last_text_element = None;
                 append_attrs_text(&mut current_text, &e, &mut refs);
             }
             Event::Text(e) if in_row => {
-                let text = String::from_utf8_lossy(e.as_ref()).trim().to_string();
+                let raw = String::from_utf8_lossy(e.as_ref());
+                let text = quick_xml::escape::unescape(&raw)
+                    .map(|text| text.into_owned())
+                    .unwrap_or_else(|_| raw.into_owned())
+                    .trim()
+                    .to_string();
+                let element = element_stack.last().cloned().unwrap_or_default();
                 if !text.is_empty() {
-                    let element = element_stack.last().map(String::as_str).unwrap_or("");
-                    if element.is_empty() || element == "row" {
-                        current_text.push(text);
+                    if merge_next_text && last_text_element.as_deref() == Some(element.as_str()) {
+                        if let Some(last) = current_text.last_mut() {
+                            last.push_str(&text);
+                        }
                     } else {
-                        current_text.push(format!("{element}={text}"));
+                        push_xml_text_part(&mut current_text, &element, &text);
                     }
+                    last_text_element = Some(element);
+                }
+                merge_next_text = false;
+            }
+            Event::GeneralRef(e) if in_row => {
+                let text = resolve_xml_ref(&e);
+                let element = element_stack.last().cloned().unwrap_or_default();
+                if !text.is_empty() {
+                    if last_text_element.as_deref() == Some(element.as_str()) {
+                        if let Some(last) = current_text.last_mut() {
+                            last.push_str(&text);
+                        }
+                    } else {
+                        push_xml_text_part(&mut current_text, &element, &text);
+                    }
+                    last_text_element = Some(element);
+                    merge_next_text = true;
                 }
             }
             Event::CData(e) if in_row => {
                 let text = String::from_utf8_lossy(e.as_ref()).trim().to_string();
                 if !text.is_empty() {
-                    let element = element_stack.last().map(String::as_str).unwrap_or("");
-                    if element.is_empty() || element == "row" {
-                        current_text.push(text);
-                    } else {
-                        current_text.push(format!("{element}={text}"));
-                    }
+                    let element = element_stack.last().cloned().unwrap_or_default();
+                    push_xml_text_part(&mut current_text, &element, &text);
+                    last_text_element = Some(element);
                 }
+                merge_next_text = false;
             }
             Event::End(_) if in_row => {
                 element_stack.pop();
                 row_depth = row_depth.saturating_sub(1);
+                merge_next_text = false;
+                last_text_element = None;
                 if row_depth == 0 {
                     in_row = false;
                     rows.push(ParsedRow {
@@ -1434,6 +1467,28 @@ fn parse_rows(xml: &[u8], limit: usize) -> Result<Vec<ParsedRow>> {
     Ok(rows)
 }
 
+fn push_xml_text_part(parts: &mut Vec<String>, element: &str, text: &str) {
+    if element.is_empty() || element == "row" {
+        parts.push(text.to_string());
+    } else {
+        parts.push(format!("{element}={text}"));
+    }
+}
+
+fn resolve_xml_ref(reference: &quick_xml::events::BytesRef<'_>) -> String {
+    if let Ok(Some(ch)) = reference.resolve_char_ref() {
+        return ch.to_string();
+    }
+    match reference.as_ref() {
+        b"lt" => "<".to_string(),
+        b"gt" => ">".to_string(),
+        b"amp" => "&".to_string(),
+        b"quot" => "\"".to_string(),
+        b"apos" => "'".to_string(),
+        other => format!("&{};", String::from_utf8_lossy(other)),
+    }
+}
+
 fn append_attrs_text(
     parts: &mut Vec<String>,
     e: &BytesStart<'_>,
@@ -1447,7 +1502,9 @@ fn append_attrs_text(
         .map(|attr| {
             (
                 String::from_utf8_lossy(attr.key.as_ref()).into_owned(),
-                String::from_utf8_lossy(attr.value.as_ref()).into_owned(),
+                attr.unescape_value()
+                    .map(|value| value.into_owned())
+                    .unwrap_or_else(|_| String::from_utf8_lossy(attr.value.as_ref()).into_owned()),
             )
         })
         .collect::<Vec<_>>();
@@ -1900,6 +1957,26 @@ const RCA_ML_SIGNAL_TOKENS: &[&str] = &[
 
 const RCA_SEARCH_TOKENS: &[&str] = &["search", "index", "backfill", "migration"];
 
+const RCA_UI_TOKENS: &[&str] = &[
+    "swiftui",
+    "uikit",
+    "appkit",
+    "layout",
+    "render",
+    "coreanimation",
+    "displaylink",
+    "animation",
+];
+
+const RCA_DATA_IO_TOKENS: &[&str] = &["sqlite", "fts", "database", "coredata", "disk", "cache"];
+
+const RCA_SIGNAL_GROUPS: &[(&str, &[&str], usize)] = &[
+    ("P1 main_ui_render", RCA_UI_TOKENS, 1),
+    ("P1 main_data_io", RCA_DATA_IO_TOKENS, 1),
+    ("P1 main_ml_media", RCA_ML_SIGNAL_TOKENS, 1),
+    ("P1 main_search_index", RCA_SEARCH_TOKENS, 1),
+];
+
 fn is_rca_relevant_symbol(symbol: &str, _text: &str) -> bool {
     let lower = symbol.to_ascii_lowercase();
     contains_any(&lower, RCA_ML_TOKENS) || contains_any(&lower, RCA_SEARCH_TOKENS)
@@ -1947,24 +2024,10 @@ fn rca_lines(
     }
 
     let mut out = Vec::new();
-    push_rca_signal(
-        &mut out,
-        aggs,
-        repo,
-        target,
-        "P0 main_ml",
-        RCA_ML_SIGNAL_TOKENS,
-        3,
-    )?;
-    push_rca_signal(
-        &mut out,
-        aggs,
-        repo,
-        target,
-        "P0 main_search_index",
-        RCA_SEARCH_TOKENS,
-        2,
-    )?;
+    push_rca_signal(&mut out, aggs, repo, target, "P0 main_app", &[], 2)?;
+    for (label, tokens, max_matches) in RCA_SIGNAL_GROUPS {
+        push_rca_signal(&mut out, aggs, repo, target, label, tokens, *max_matches)?;
+    }
 
     if let Some(main) = aggs
         .iter()
@@ -2046,7 +2109,11 @@ fn push_rca_signal(
             is_main_thread(agg.thread.as_deref(), &agg.first_excerpt)
                 && has_app_context(agg, target)
                 && is_heavy_cpu_signal(agg)
-                && contains_any(&text, tokens)
+                && if tokens.is_empty() {
+                    has_app_symbol_frame(agg)
+                } else {
+                    contains_any(&text, tokens)
+                }
         })
         .collect::<Vec<_>>();
     matches.sort_by(|a, b| {
@@ -2277,12 +2344,157 @@ fn swift_signal_lines(aggs: &[CpuAgg], limit: usize) -> Vec<String> {
     out
 }
 
-fn trim_diagnose_to_budget(output: &mut DiagnoseOutput, budget: usize) {
-    let floor = budget.max(700);
-    while serde_yaml::to_string(output)
-        .map(|text| text.chars().count() > floor)
-        .unwrap_or(false)
-    {
+fn trim_summary_to_budget(output: &mut SummaryOutput, budget: usize, format: OutputFormat) {
+    let target = budget.max(320);
+    for _ in 0..160 {
+        if output::char_len(format, output) <= target {
+            break;
+        }
+        if !compress_findings_step(&mut output.findings) {
+            break;
+        }
+    }
+    output.coverage.shown_findings = output.findings.len();
+    if output.findings.is_empty() {
+        output.next_commands.clear();
+    }
+}
+
+fn trim_find_to_budget(output: &mut FindOutput, budget: usize, format: OutputFormat) {
+    let target = budget.max(320);
+    for _ in 0..160 {
+        if output::char_len(format, output) <= target {
+            break;
+        }
+        if !compress_findings_step(&mut output.matches) {
+            break;
+        }
+    }
+    output.next_commands.truncate(output.matches.len().min(1));
+}
+
+fn compress_findings_step(findings: &mut Vec<Finding>) -> bool {
+    if shrink_longest_excerpt(findings, 64) {
+        return true;
+    }
+    if findings.len() > 1 {
+        findings.pop();
+        return true;
+    }
+    if shrink_longest_title(findings, 96) {
+        return true;
+    }
+    shrink_longest_excerpt(findings, 32)
+}
+
+fn shrink_longest_excerpt(findings: &mut [Finding], target: usize) -> bool {
+    let Some((index, len)) = findings
+        .iter()
+        .enumerate()
+        .map(|(index, finding)| (index, finding.excerpt.chars().count()))
+        .max_by_key(|(_, len)| *len)
+    else {
+        return false;
+    };
+    if len <= target {
+        return false;
+    }
+    findings[index].excerpt = output::truncate_chars(&findings[index].excerpt, target);
+    true
+}
+
+fn shrink_longest_title(findings: &mut [Finding], target: usize) -> bool {
+    let Some((index, len)) = findings
+        .iter()
+        .enumerate()
+        .map(|(index, finding)| (index, finding.title.chars().count()))
+        .max_by_key(|(_, len)| *len)
+    else {
+        return false;
+    };
+    if len <= target {
+        return false;
+    }
+    findings[index].title = output::truncate_chars(&findings[index].title, target);
+    true
+}
+
+fn trim_drill_to_budget(output: &mut DrillOutput, budget: usize, format: OutputFormat) {
+    let target = budget.max(320);
+    for _ in 0..160 {
+        if output::char_len(format, output) <= target {
+            break;
+        }
+        if output.nearby_evidence.len() > 1 {
+            remove_farthest_nearby_row(output);
+            continue;
+        }
+        if output
+            .focus
+            .as_ref()
+            .is_some_and(|focus| focus.excerpt.chars().count() > 64)
+        {
+            if let Some(focus) = output.focus.as_mut() {
+                focus.excerpt = output::truncate_chars(&focus.excerpt, 64);
+            }
+            continue;
+        }
+        if output.interpretation_hints.len() > 1 {
+            output.interpretation_hints.pop();
+            continue;
+        }
+        break;
+    }
+}
+
+fn remove_farthest_nearby_row(output: &mut DrillOutput) {
+    let center = output
+        .focus
+        .as_ref()
+        .and_then(|focus| row_index_from_evidence(&focus.evidence))
+        .or_else(|| row_index_from_evidence(&output.resolved_evidence));
+    let remove_at = if let Some(center) = center {
+        output
+            .nearby_evidence
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, row)| row.row_index.abs_diff(center))
+            .map(|(index, _)| index)
+    } else {
+        output.nearby_evidence.len().checked_sub(1)
+    };
+    if let Some(index) = remove_at {
+        output.nearby_evidence.remove(index);
+    }
+}
+
+fn row_index_from_evidence(evidence: &str) -> Option<usize> {
+    evidence.rsplit(':').next()?.parse().ok()
+}
+
+fn trim_raw_to_budget(output: &mut RawOutput, budget: usize, format: OutputFormat) {
+    let target = budget.max(320);
+    for _ in 0..80 {
+        if output::char_len(format, output) <= target {
+            break;
+        }
+        if !output.nearby.is_empty() {
+            output.nearby.pop();
+            continue;
+        }
+        let len = output.text.chars().count();
+        if len > 64 {
+            let next = (len * 3 / 4).max(64);
+            output.text = output::truncate_chars(&output.text, next);
+            continue;
+        }
+        break;
+    }
+}
+
+fn trim_diagnose_to_budget(output: &mut DiagnoseOutput, budget: usize, format: OutputFormat) {
+    let floor = budget.max(320);
+    while output::char_len(format, output) > floor {
         if output.top.len() > 2 {
             output.top.pop();
         } else if output.main.len() > 2 {
@@ -2532,10 +2744,39 @@ fn interpretation_hints(finding: &Finding) -> Vec<String> {
     hints
 }
 
+fn preset_evidence_code(preset: Preset) -> &'static str {
+    match preset {
+        Preset::Overview => "o",
+        Preset::Animation => "a",
+        Preset::Cpu => "c",
+        Preset::CpuCounters => "cc",
+        Preset::Diagnostics => "d",
+        Preset::Energy => "e",
+        Preset::Hangs => "h",
+        Preset::Health => "hh",
+        Preset::Memory => "m",
+        Preset::Poi => "p",
+        Preset::ThreadState => "ts",
+        Preset::Ui => "u",
+        Preset::Oslog => "l",
+    }
+}
+
+fn preset_from_long_name(name: &str) -> Option<Preset> {
+    Preset::all_index_presets()
+        .iter()
+        .copied()
+        .find(|preset| preset.as_str() == name)
+        .or(match name {
+            "overview" => Some(Preset::Overview),
+            _ => None,
+        })
+}
+
 fn table_evidence_id(preset: Preset, schema: &SchemaRef) -> String {
     format!(
-        "ev:{}:run{}:table{}",
-        preset.as_str(),
+        "ev:{}:{}:{}",
+        preset_evidence_code(preset),
         schema.run,
         schema.table_index
     )
@@ -2543,12 +2784,45 @@ fn table_evidence_id(preset: Preset, schema: &SchemaRef) -> String {
 
 fn row_evidence_id(preset: Preset, schema: &SchemaRef, row_index: usize) -> String {
     format!(
-        "ev:{}:run{}:table{}:row{}",
-        preset.as_str(),
+        "ev:{}:{}:{}:{}",
+        preset_evidence_code(preset),
         schema.run,
         schema.table_index,
         row_index
     )
+}
+
+fn normalize_evidence_input(id: &str) -> String {
+    let parts = id.split(':').collect::<Vec<_>>();
+    if parts.len() != 4 && parts.len() != 5 {
+        return id.to_string();
+    }
+    if parts[0] != "ev" || !parts[2].starts_with("run") || !parts[3].starts_with("table") {
+        return id.to_string();
+    }
+    let Some(preset) = preset_from_long_name(parts[1]) else {
+        return id.to_string();
+    };
+    let run = &parts[2]["run".len()..];
+    let table = &parts[3]["table".len()..];
+    if run.is_empty() {
+        return id.to_string();
+    }
+    if table.is_empty() || !table.bytes().all(|b| b.is_ascii_digit()) {
+        return id.to_string();
+    }
+    let mut compact = format!("ev:{}:{}:{}", preset_evidence_code(preset), run, table);
+    if parts.len() == 5 {
+        let Some(row) = parts[4].strip_prefix("row") else {
+            return id.to_string();
+        };
+        if row.is_empty() || !row.bytes().all(|b| b.is_ascii_digit()) {
+            return id.to_string();
+        }
+        compact.push(':');
+        compact.push_str(row);
+    }
+    compact
 }
 
 fn validate_trace(trace: &Path) -> Result<()> {
@@ -3719,6 +3993,18 @@ mod tests {
     }
 
     #[test]
+    fn parses_escaped_xml_text_and_attributes() {
+        let xml = br#"<trace-query-result><row category="A&amp;B"><symbol>Foo&lt;Bar&gt;&#65;</symbol></row></trace-query-result>"#;
+        let rows = parse_rows(xml, 10).unwrap();
+        assert!(rows[0].flat_text.contains("category=A&B"));
+        assert!(
+            rows[0].flat_text.contains("symbol=Foo<Bar>A"),
+            "flat_text={:?}",
+            rows[0].flat_text
+        );
+    }
+
+    #[test]
     fn extracts_symbol_hint() {
         let symbol = symbol_hint("symbol=ExampleDataStore.searchWithFTS 68.1%").unwrap();
         assert_eq!(symbol, "ExampleDataStore.searchWithFTS");
@@ -3854,5 +4140,94 @@ mod tests {
             &row,
             "ExampleEmbeddingPipeline.embeddingCache"
         ));
+    }
+
+    #[test]
+    fn evidence_ids_are_compact_and_legacy_ids_are_accepted() {
+        let schema = SchemaRef {
+            run: "2".to_string(),
+            table_index: 7,
+            schema_name: "time-profile".to_string(),
+            name: None,
+            documentation: None,
+            suggested_xpath: String::new(),
+        };
+        assert_eq!(table_evidence_id(Preset::Cpu, &schema), "ev:c:2:7");
+        assert_eq!(row_evidence_id(Preset::Cpu, &schema, 99), "ev:c:2:7:99");
+        assert_eq!(
+            normalize_evidence_input("ev:cpu:run2:table7:row99"),
+            "ev:c:2:7:99"
+        );
+        assert_eq!(
+            normalize_evidence_input("ev:thread-state:run2:table7"),
+            "ev:ts:2:7"
+        );
+    }
+
+    #[test]
+    fn rca_includes_generic_app_frame_hotspot() {
+        let agg = CpuAgg {
+            symbol: "FeedController.updateLayout()".to_string(),
+            module: Some("Deck".to_string()),
+            thread: Some("Main Thread".to_string()),
+            total_weight: 220.0,
+            unit: "ms",
+            sample_count: 3,
+            first_evidence: "ev:c:1:1:8".to_string(),
+            first_schema: "time-profile".to_string(),
+            first_excerpt: "process=Deck thread=Main Thread name=FeedController.updateLayout()"
+                .to_string(),
+        };
+
+        let lines = rca_lines(&[agg], &[], None, Some("Deck")).unwrap();
+        assert!(lines.iter().any(|line| line.starts_with("P0 main_app")));
+    }
+
+    #[test]
+    fn summary_trimming_enforces_approximate_budget() {
+        let findings = (1..=12)
+            .map(|index| Finding {
+                id: format!("cpu.hotspot.{index}"),
+                severity: "medium",
+                title: format!("ExampleApp.hotspotNumber{index}"),
+                symbol: Some(format!("ExampleApp.hotspotNumber{index}")),
+                module: Some("ExampleApp".to_string()),
+                thread: Some("Main Thread".to_string()),
+                score: 100.0,
+                percent_hint: Some(10.0),
+                time_ms_hint: Some(100.0),
+                schema: "time-profile".to_string(),
+                evidence: format!("ev:c:1:1:{index}"),
+                excerpt: "name=ExampleApp.hotspot thread=Main Thread weight=100 ms ".repeat(8),
+                next: format!(
+                    "aitrace drill /very/long/path/to/a/trace/bundle/ExampleApp.trace ev:c:1:1:{index} --depth 8 --budget 1000"
+                ),
+            })
+            .collect::<Vec<_>>();
+        let mut output = SummaryOutput {
+            kind: "aitrace.summary.v1",
+            trace: "/very/long/path/to/a/trace/bundle/ExampleApp.trace".to_string(),
+            preset: "cpu".to_string(),
+            run: Some("1".to_string()),
+            cache_db: None,
+            target: Some("ExampleApp".to_string()),
+            thread: None,
+            coverage: Coverage {
+                indexed_rows_for_preset: 10_000,
+                shown_findings: findings.len(),
+                budget_chars: 1200,
+                hidden_system_frames: "folded",
+                note: "schema-aware compact summary; use evidence IDs for drill/raw".to_string(),
+            },
+            findings,
+            next_commands: vec![
+                "aitrace drill /very/long/path/to/a/trace/bundle/ExampleApp.trace ev:c:1:1:1 --budget 1000".to_string(),
+            ],
+        };
+
+        trim_summary_to_budget(&mut output, 1200, OutputFormat::AiYaml);
+        assert!(output::yaml_char_len(&output) <= 1200);
+        assert_eq!(output.coverage.shown_findings, output.findings.len());
+        assert!(output.findings.len() < 12);
     }
 }

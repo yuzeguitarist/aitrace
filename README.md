@@ -62,7 +62,7 @@ Start with a local `.trace` bundle in the current folder, for example
 Preferred AI one-shot command:
 
 ```bash
-aitrace diagnose Deck.trace --target Deck --repo . --budget 1800
+aitrace diagnose Deck.trace --target Deck --repo . --budget 1800 --format ai-compact
 ```
 
 `diagnose` defaults to `--run latest` so a giant multi-run trace does not
@@ -78,7 +78,7 @@ silently index every run. It prints compact RCA lines only:
 Inspect a trace without exporting giant XML into the AI context:
 
 ```bash
-aitrace inspect Deck.trace --format ai-yaml
+aitrace inspect Deck.trace --format ai-compact
 ```
 
 `summary`, `find`, `drill`, and `raw` auto-build the cache when needed. Use
@@ -135,7 +135,7 @@ aitrace drill Deck.trace cpu.hotspot.1 --preset cpu --depth 8 --budget 1000
 Print bounded raw evidence only when necessary:
 
 ```bash
-aitrace raw Deck.trace ev:cpu:run1:table53:row4428 --context 4 --budget 4000
+aitrace raw Deck.trace ev:c:1:53:4428 --context 4 --budget 4000
 ```
 
 ## AI agent usage rule
@@ -149,25 +149,28 @@ When analyzing Apple Instruments `.trace` bundles:
 1. Do not run `xcrun xctrace` directly, and do not paste exported XML into the
    model context.
 2. If the environment is unknown, run `aitrace doctor` first.
-3. Start with `aitrace diagnose TRACE.trace --target APP --repo . --budget 1800`.
+3. Start with `aitrace diagnose TRACE.trace --target APP --repo . --budget 1800 --format ai-compact`.
    `diagnose` defaults to `--run latest`; use `--run all` only when explicitly
    needed.
 4. If the trace contents are unknown, run
-   `aitrace inspect TRACE.trace --format ai-yaml`.
+   `aitrace inspect TRACE.trace --format ai-compact`.
 5. Use targeted follow-up summaries, usually with `--run latest`:
-   - `aitrace summary TRACE.trace --preset cpu --target APP --run latest --budget 1200`
-   - `aitrace summary TRACE.trace --preset animation --target APP --run latest --budget 1200`
-   - `aitrace summary TRACE.trace --preset ui --target APP --run latest --budget 1200`
-   - `aitrace summary TRACE.trace --preset cpu-counters --target APP --run latest --budget 1200`
-   - `aitrace summary TRACE.trace --preset thread-state --target APP --run latest --budget 1200`
-   - `aitrace summary TRACE.trace --preset poi --target APP --run latest --budget 1200`
-   - `aitrace summary TRACE.trace --preset diagnostics --target APP --run latest --budget 1600`
-   - `aitrace summary TRACE.trace --preset energy --target APP --run latest --budget 1600`
-   - `aitrace summary TRACE.trace --preset hangs --target APP --run latest --budget 1200`
-   - `aitrace summary TRACE.trace --preset health --target APP --run latest --budget 1200`
-   - `aitrace summary TRACE.trace --preset memory --target APP --run latest --budget 1200`
+   - `aitrace summary TRACE.trace --preset cpu --target APP --run latest --budget 1200 --format ai-compact`
+   - `aitrace summary TRACE.trace --preset animation --target APP --run latest --budget 1200 --format ai-compact`
+   - `aitrace summary TRACE.trace --preset ui --target APP --run latest --budget 1200 --format ai-compact`
+   - `aitrace summary TRACE.trace --preset cpu-counters --target APP --run latest --budget 1200 --format ai-compact`
+   - `aitrace summary TRACE.trace --preset thread-state --target APP --run latest --budget 1200 --format ai-compact`
+   - `aitrace summary TRACE.trace --preset poi --target APP --run latest --budget 1200 --format ai-compact`
+   - `aitrace summary TRACE.trace --preset diagnostics --target APP --run latest --budget 1600 --format ai-compact`
+   - `aitrace summary TRACE.trace --preset energy --target APP --run latest --budget 1600 --format ai-compact`
+   - `aitrace summary TRACE.trace --preset hangs --target APP --run latest --budget 1200 --format ai-compact`
+   - `aitrace summary TRACE.trace --preset health --target APP --run latest --budget 1200 --format ai-compact`
+   - `aitrace summary TRACE.trace --preset memory --target APP --run latest --budget 1200 --format ai-compact`
 6. Use `aitrace find`, `aitrace drill`, and `aitrace raw` only with symbols,
-   finding IDs, or evidence IDs produced by `aitrace`.
+   finding IDs, or evidence IDs produced by `aitrace`; pass `--format ai-compact`
+   when the output is for the model rather than a human. In `ai-compact` output,
+   expand `$TRACE` from top-level `t` and `$EV` from the sibling `ev` before
+   executing a suggested command.
 7. Use `aitrace export` only for parser debugging, never as the normal AI loop.
 ```
 
@@ -202,6 +205,7 @@ In AI mode (`--format ai-yaml`, the default):
 - stdout contains only structured result data
 - `inspect` uses short schema keys (`r`, `i`, `s`, `n`) by default
 - `diagnose` intentionally uses short keys and line strings to minimize tokens
+- `--format ai-compact` keeps the YAML tree but shortens repeated keys and evidence IDs; in command strings, `$TRACE` refers to the top-level trace path (`t`) and `$EV` refers to the sibling evidence ID (`ev`), so agents can expand them before execution
 - `xctrace` stderr is compacted into normalized errors
 - full XML is never printed by `summary`/`find`/`drill`
 - every summary finding contains an `evidence` ID
@@ -229,8 +233,8 @@ cargo clippy --all-targets -- -D warnings
 Create and push a version tag:
 
 ```bash
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.3.0
+git push origin v0.3.0
 ```
 
 GitHub Actions builds precompiled macOS binaries for Apple Silicon and Intel,

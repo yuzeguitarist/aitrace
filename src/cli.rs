@@ -254,6 +254,8 @@ pub enum Commands {
 #[serde(rename_all = "kebab-case")]
 pub enum OutputFormat {
     AiYaml,
+    /// Token-optimized structured output for agents. Keeps YAML shape but uses short keys.
+    AiCompact,
     Json,
     Md,
 }

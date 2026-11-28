@@ -11,7 +11,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-pub const PARSER_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-perf15");
+pub const PARSER_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-perf16");
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CacheInfo {
@@ -168,6 +168,7 @@ pub fn open_db(db_path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(None, "cache_size", -64_000)?;
+    conn.pragma_update(None, "busy_timeout", 30_000)?;
     init_db(&conn)?;
     Ok(conn)
 }
@@ -730,7 +731,7 @@ fn row_from_sql(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedRow> {
     })
 }
 
-fn is_obvious_system_row(row: &IndexedRow) -> bool {
+pub(crate) fn is_obvious_system_row(row: &IndexedRow) -> bool {
     let joined = format!(
         "{} {} {}",
         row.symbol_hint.as_deref().unwrap_or(""),

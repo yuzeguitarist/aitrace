@@ -3951,7 +3951,7 @@ fn file_title_hint(text: &str) -> Option<String> {
             }
         }
     }
-    first_attr(text, &["process", "syscall", "name"])
+    first_attr(text, &["syscall", "name", "process"])
 }
 
 fn file_excerpt(text: &str) -> String {
@@ -4084,8 +4084,11 @@ fn file_score(text: &str, time_ms: Option<f64>) -> Option<f64> {
             let value = value.to_ascii_lowercase();
             contains_any(&value, &["antipattern", "error", "fault", "slow"])
         });
-    if errno_bad || explicit_error || descriptive_problem || lower.contains("antipattern") {
-        score += 10_000.0;
+    if errno_bad || explicit_error {
+        score += 2.0;
+    }
+    if descriptive_problem || lower.contains("antipattern") {
+        score += 100.0;
     }
     if text.contains("fd-open-backtrace=") && !text.contains("syscall=") {
         score /= 1000.0;

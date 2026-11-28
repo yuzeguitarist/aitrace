@@ -92,6 +92,8 @@ Evidence IDs are positional and preset-coded: `c:1:14:6` means CPU preset, run 1
 
 Inspect schema tables use a pipe-separated compact table. The header is `r|i|s` (run, table indexes, schema) or `r|i|s|n` when display names exist. Repeated table indexes are compressed as comma lists/ranges such as `14,16-18`; no information is lost because every original index remains visible.
 
+Finding lists use the same self-describing pipe-table style. The first line may carry uniform metadata such as `sch=time-profile`; the header then names each remaining column (`i|sev|ti|th|s|ev|ex`). Columns that merely duplicate another visible value are omitted, escaped pipes are written as `\|`, and `ev` remains the exact opaque evidence token for `drill`/`raw`.
+
 ## Cache
 
 Caches live in `~/Library/Caches/aitrace` by default, falling back to `${TMPDIR}/aitrace-cache` when necessary.
@@ -122,9 +124,11 @@ For a broader local compatibility matrix:
 
 ```bash
 python3 scripts/record-template-matrix.py
+python3 scripts/record-template-matrix.py swiftui animation-hitches app-launch  # selected rebuild
+python3 scripts/validate-template-matrix.py                                    # end-to-end summary/drill/raw matrix
 ```
 
-This attempts every macOS-visible Instruments template, saves local traces/logs/inspect output under the ignored `fixtures/template-matrix/` directory, and writes `report.json`. Some templates are expectedly unsupported in a macOS VM (for example Power Profiler, Processor Trace, RealityKit, and hardware CPU counters); `aitrace` surfaces their embedded run-issue messages instead of failing silently.
+This attempts every macOS-visible Instruments template, saves local traces/logs/inspect output under the ignored `fixtures/template-matrix/` directory, and writes `report.json`. Some templates are expectedly unsupported or incomplete in a macOS VM (for example Power Profiler, Processor Trace, RealityKit, hardware CPU counters, and allocation-family recording hangs); `aitrace` surfaces their embedded run-issue messages instead of failing silently. The matrix still exercises their inspect/error path, while supported templates are validated through summary, drill, and raw evidence.
 
 ## Release
 

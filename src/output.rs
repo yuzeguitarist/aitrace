@@ -235,9 +235,11 @@ fn compact_finding_table(value: Value, trace: Option<&str>) -> Value {
     };
     let mut metadata = Vec::new();
     let mut present = present;
-    if let Some(schema) = uniform_value("schema") {
-        metadata.push(format!("sch={}", escape_schema_table_field(&schema)));
-        present.retain(|(key, _)| *key != "schema");
+    for (key, short) in [("schema", "sch"), ("module", "mod"), ("thread", "th")] {
+        if let Some(value) = uniform_value(key) {
+            metadata.push(format!("{short}={}", escape_schema_table_field(&value)));
+            present.retain(|(present_key, _)| *present_key != key);
+        }
     }
     let symbol_is_title = rows.iter().all(|row| {
         let row = row.as_mapping().expect("validated finding row");
@@ -253,6 +255,21 @@ fn compact_finding_table(value: Value, trace: Option<&str>) -> Value {
     });
     if symbol_is_title {
         present.retain(|(key, _)| *key != "symbol");
+    }
+    let module_is_title = rows.iter().all(|row| {
+        let row = row.as_mapping().expect("validated finding row");
+        let module = row
+            .get(Value::String("module".to_string()))
+            .map(yaml_scalar_text)
+            .unwrap_or_default();
+        let title = row
+            .get(Value::String("title".to_string()))
+            .map(yaml_scalar_text)
+            .unwrap_or_default();
+        !module.is_empty() && module == title
+    });
+    if module_is_title {
+        present.retain(|(key, _)| *key != "module");
     }
     let time_is_score = rows.iter().all(|row| {
         let row = row.as_mapping().expect("validated finding row");
@@ -466,7 +483,7 @@ pub fn truncate_chars(input: &str, budget: usize) -> String {
         return input.to_string();
     }
 
-    let keep = budget.saturating_sub(32);
+    let keep = budget.saturating_sub(1);
     let mut out = input.chars().take(keep).collect::<String>();
     out.push('…');
     out

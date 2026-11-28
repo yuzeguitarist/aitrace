@@ -346,6 +346,17 @@ pub fn summary(
             limit,
             budget / limit.max(1).max(2),
         )
+    } else if preset == Preset::Concurrency {
+        let rows = cache::load_rows_for_preset(
+            &conn,
+            preset,
+            resolved_run.as_deref(),
+            target.as_deref(),
+            thread.as_deref(),
+            hide_system,
+            250_000,
+        )?;
+        concurrency_findings_from_rows(&trace, rows, limit, budget / limit.max(1).max(2))
     } else if preset == Preset::CpuCounters {
         let mut rows = cache::load_rows_for_preset(
             &conn,
@@ -1211,7 +1222,7 @@ fn matching_schemas(schemas: &[SchemaRef], preset: Preset) -> Vec<&SchemaRef> {
         }
     }
 
-    let domain_primary = match preset {
+    let mut domain_primary = match preset {
         Preset::File => schemas
             .iter()
             .filter(|schema| is_primary_file_schema(&schema.schema_name))
@@ -1250,6 +1261,19 @@ fn matching_schemas(schemas: &[SchemaRef], preset: Preset) -> Vec<&SchemaRef> {
             .collect::<Vec<_>>(),
         _ => Vec::new(),
     };
+    if preset == Preset::Concurrency
+        && domain_primary.iter().any(|schema| {
+            schema
+                .schema_name
+                .eq_ignore_ascii_case("SwiftTaskStateTable")
+        })
+    {
+        domain_primary.retain(|schema| {
+            !schema
+                .schema_name
+                .eq_ignore_ascii_case("SwiftTaskCollectionlessStateTable")
+        });
+    }
     if !domain_primary.is_empty() {
         return domain_primary;
     }
@@ -1327,6 +1351,8 @@ fn is_primary_concurrency_schema(schema_name: &str) -> bool {
         || name.starts_with("swiftconcurrecy")
         || name.starts_with("swiftconcurrency"))
         && !name.contains("count")
+        && !name.contains("queuesize")
+        && !name.contains("lifetime")
 }
 
 fn is_primary_data_schema(schema_name: &str) -> bool {
@@ -2083,6 +2109,122 @@ fn cpu_findings_from_rows(
             next: String::new(),
         })
         .collect()
+}
+
+#[derive(Debug, Clone)]
+struct ConcurrencyAgg {
+    title: String,
+    actor: Option<String>,
+    state: Option<String>,
+    thread: Option<String>,
+    total_ms: f64,
+    count: usize,
+    first_evidence: String,
+    first_schema: String,
+}
+
+fn concurrency_findings_from_rows(
+    _trace: &Path,
+    rows: Vec<IndexedRow>,
+    limit: usize,
+    excerpt_budget: usize,
+) -> Vec<Finding> {
+    let mut aggs = HashMap::<String, ConcurrencyAgg>::new();
+    for row in rows {
+        let task = attr_value(&row.flat_text, "task");
+        let actor = attr_value(&row.flat_text, "actor")
+            .or_else(|| attr_value(&row.flat_text, "enqueued-actor"));
+        let state = attr_value(&row.flat_text, "state")
+            .or_else(|| attr_value(&row.flat_text, "thread-state"));
+        let title = task
+            .clone()
+            .or_else(|| actor.clone())
+            .or_else(|| state.clone())
+            .unwrap_or_else(|| row.schema_name.clone());
+        let key = format!(
+            "{}|{}|{}",
+            task.as_deref().unwrap_or(""),
+            actor.as_deref().unwrap_or(""),
+            state.as_deref().unwrap_or("")
+        );
+        let entry = aggs.entry(key).or_insert_with(|| ConcurrencyAgg {
+            title,
+            actor,
+            state,
+            thread: row.thread_hint.clone(),
+            total_ms: 0.0,
+            count: 0,
+            first_evidence: row.evidence_id.clone(),
+            first_schema: row.schema_name.clone(),
+        });
+        entry.total_ms += row.time_ms_hint.unwrap_or(0.0);
+        entry.count += 1;
+    }
+
+    let mut rows = aggs.into_values().collect::<Vec<_>>();
+    rows.sort_by(|a, b| {
+        concurrency_agg_score(b)
+            .total_cmp(&concurrency_agg_score(a))
+            .then(b.count.cmp(&a.count))
+    });
+    rows.into_iter()
+        .take(limit)
+        .enumerate()
+        .map(|(index, agg)| {
+            let score = concurrency_agg_score(&agg);
+            Finding {
+                id: format!("concurrency.hotspot.{}", index + 1),
+                severity: if score >= 500.0 {
+                    "high"
+                } else if score >= 50.0 {
+                    "medium"
+                } else {
+                    "low"
+                },
+                title: output::truncate_chars(&agg.title, 96),
+                symbol: None,
+                module: agg.actor.clone(),
+                thread: agg.thread.as_deref().map(compact_thread_display),
+                score: round1(score),
+                percent_hint: None,
+                time_ms_hint: Some(round2(agg.total_ms)),
+                schema: agg.first_schema,
+                evidence: agg.first_evidence,
+                excerpt: output::truncate_chars(
+                    &format!(
+                        "dur={} n={}{}{}",
+                        round2(agg.total_ms),
+                        agg.count,
+                        agg.state
+                            .as_ref()
+                            .map(|state| format!(" state={state}"))
+                            .unwrap_or_default(),
+                        agg.actor
+                            .as_ref()
+                            .map(|actor| format!(" actor={}", output::truncate_chars(actor, 48)))
+                            .unwrap_or_default()
+                    ),
+                    excerpt_budget.max(96),
+                ),
+                next: String::new(),
+            }
+        })
+        .collect()
+}
+
+fn concurrency_agg_score(agg: &ConcurrencyAgg) -> f64 {
+    let interesting = agg
+        .state
+        .as_deref()
+        .map(|state| {
+            let state = state.to_ascii_lowercase();
+            state.contains("blocked")
+                || state.contains("suspended")
+                || state.contains("cancelled")
+                || state.contains("waiting")
+        })
+        .unwrap_or(false);
+    agg.total_ms * 20.0 + agg.count as f64 + if interesting { 500.0 } else { 0.0 }
 }
 
 #[derive(Debug, Clone)]
@@ -2882,11 +3024,11 @@ fn trim_find_to_budget(output: &mut FindOutput, budget: usize, format: OutputFor
 }
 
 fn compress_findings_step(findings: &mut Vec<Finding>) -> bool {
-    if shrink_longest_excerpt(findings, 64) {
-        return true;
-    }
     if findings.len() > 1 {
         findings.pop();
+        return true;
+    }
+    if shrink_longest_excerpt(findings, 64) {
         return true;
     }
     if shrink_longest_title(findings, 96) {

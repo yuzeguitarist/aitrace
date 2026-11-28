@@ -19,7 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "fixtures"
 OUT = FIXTURES / "template-matrix"
 PROBE = FIXTURES / "PerfProbe"
-UI_PROBE = FIXTURES / "UiProbe.app" / "Contents" / "MacOS" / "UiProbe"
+UI_BINARY = FIXTURES / "UiProbe"
+UI_PROBE = FIXTURES / "UiProbe.app"
 AUDIO_PROBE = FIXTURES / "AudioProbe"
 AITRACE = ROOT / "target" / "debug" / "aitrace"
 
@@ -101,9 +102,8 @@ def main() -> None:
             "-O",
             "-swift-version",
             "5",
-            "-parse-as-library",
             "-o",
-            str(UI_PROBE),
+            str(UI_BINARY),
             str(FIXTURES / "UiProbe.swift"),
         ],
         check=True,

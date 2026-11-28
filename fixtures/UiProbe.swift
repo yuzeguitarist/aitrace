@@ -2,22 +2,32 @@ import SwiftUI
 import Combine
 import AppKit
 
-@main
-struct UiProbeApp: App {
-    init() {
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var window: NSWindow?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
         let seconds = CommandLine.arguments.dropFirst().first.flatMap(TimeInterval.init) ?? 5.0
+        window = NSWindow(
+            contentRect: NSRect(x: 120, y: 120, width: 380, height: 260),
+            styleMask: [.titled, .closable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
+        window?.title = "UiProbe"
+        window?.contentView = NSHostingView(rootView: ContentView())
+        window?.makeKeyAndOrderFront(nil)
+        NSApplication.shared.setActivationPolicy(.regular)
+        NSApplication.shared.activate(ignoringOtherApps: true)
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
             NSApplication.shared.terminate(nil)
         }
     }
-
-    var body: some Scene {
-        WindowGroup("UiProbe") {
-            ContentView()
-                .frame(width: 360, height: 240)
-        }
-    }
 }
+
+let application = NSApplication.shared
+let delegate = AppDelegate()
+application.delegate = delegate
+application.run()
 
 struct ContentView: View {
     @State private var tick = 0

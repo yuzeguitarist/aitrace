@@ -1223,6 +1223,10 @@ fn matching_schemas(schemas: &[SchemaRef], preset: Preset) -> Vec<&SchemaRef> {
     }
 
     let mut domain_primary = match preset {
+        Preset::Energy => schemas
+            .iter()
+            .filter(|schema| is_primary_energy_schema(&schema.schema_name))
+            .collect::<Vec<_>>(),
         Preset::File => schemas
             .iter()
             .filter(|schema| is_primary_file_schema(&schema.schema_name))
@@ -1261,6 +1265,30 @@ fn matching_schemas(schemas: &[SchemaRef], preset: Preset) -> Vec<&SchemaRef> {
             .collect::<Vec<_>>(),
         _ => Vec::new(),
     };
+    if preset == Preset::File
+        && domain_primary
+            .iter()
+            .any(|schema| schema.schema_name.eq_ignore_ascii_case("fssyscall"))
+    {
+        domain_primary.retain(|schema| {
+            !schema
+                .schema_name
+                .eq_ignore_ascii_case("filedescriptortimeslices")
+        });
+    }
+    if preset == Preset::Energy
+        && domain_primary.iter().any(|schema| {
+            schema
+                .schema_name
+                .eq_ignore_ascii_case("activity-monitor-process-live")
+        })
+    {
+        domain_primary.retain(|schema| {
+            !schema
+                .schema_name
+                .eq_ignore_ascii_case("activity-monitor-process-ledger")
+        });
+    }
     if preset == Preset::Concurrency
         && domain_primary.iter().any(|schema| {
             schema
@@ -1297,6 +1325,13 @@ fn is_primary_oslog_schema(schema_name: &str) -> bool {
 fn is_primary_poi_schema(schema_name: &str) -> bool {
     let name = schema_name.to_ascii_lowercase();
     name == "ossignpostintervals" || name == "pointsofinterestevents"
+}
+
+fn is_primary_energy_schema(schema_name: &str) -> bool {
+    matches!(
+        schema_name.to_ascii_lowercase().as_str(),
+        "activity-monitor-process-live" | "activity-monitor-process-ledger"
+    )
 }
 
 fn is_primary_file_schema(schema_name: &str) -> bool {
@@ -3246,6 +3281,18 @@ fn finding_from_row(
         Preset::Poi => poi_excerpt(&row.flat_text),
         Preset::ThreadState => thread_state_excerpt(&row.flat_text),
         Preset::Ui => ui_excerpt(&row.flat_text),
+        Preset::Oslog => keyed_excerpt(
+            &row.flat_text,
+            &[
+                ("time", "time"),
+                ("message-type", "type"),
+                ("subsystem", "sub"),
+                ("category", "cat"),
+                ("message", "msg"),
+                ("format-string", "fmt"),
+                ("process", "proc"),
+            ],
+        ),
         Preset::Network => network_excerpt(&row.flat_text),
         Preset::Energy => energy_excerpt(&row.flat_text),
         Preset::File => file_excerpt(&row.flat_text),
@@ -3720,11 +3767,12 @@ fn score_row_for_preset(
         Preset::Network => network_score(text).unwrap_or(base),
         Preset::Energy => energy_score(text).unwrap_or(base),
         Preset::File => file_score(text, time_ms).unwrap_or(base),
-        Preset::Gpu => gpu_score(text, time_ms).unwrap_or(base),
+        Preset::Gpu => gpu_score(schema_name, text, time_ms).unwrap_or(base),
         Preset::Audio => audio_score(text, time_ms).unwrap_or(base),
         Preset::Concurrency => concurrency_score(text, time_ms).unwrap_or(base),
         Preset::Data => data_score(text, time_ms).unwrap_or(base),
         Preset::Ai => ai_score(text, time_ms).unwrap_or(base),
+        Preset::Oslog => oslog_score(text).unwrap_or(base),
         Preset::Power => power_score(text).unwrap_or(base),
         Preset::Launch => launch_score(text, time_ms).unwrap_or(base),
         _ => base,
@@ -3747,7 +3795,7 @@ fn symbol_hint_for_preset(preset: Preset, text: &str) -> Option<String> {
         )
         .or_else(|| symbol_hint(text)),
         Preset::File => file_title_hint(text).or_else(|| symbol_hint(text)),
-        Preset::Gpu => first_attr(text, &["process", "label", "name", "encoder", "shader"])
+        Preset::Gpu => first_attr(text, &["label", "name", "encoder", "shader", "process"])
             .or_else(|| symbol_hint(text)),
         Preset::Audio => {
             first_attr(text, &["process", "device", "stream", "name"]).or_else(|| symbol_hint(text))
@@ -3776,7 +3824,7 @@ fn module_hint_for_preset(preset: Preset, text: &str) -> Option<String> {
         Preset::Animation => attr_value(text, "process")
             .or_else(|| attr_value(text, "subsystem"))
             .or_else(|| module_hint(text)),
-        Preset::Energy => pid_hint(text).or_else(|| module_hint(text)),
+        Preset::Energy => module_hint(text),
         Preset::Health => process_hint(text)
             .or_else(|| attr_value(text, "process"))
             .or_else(|| module_hint(text)),
@@ -3787,6 +3835,7 @@ fn module_hint_for_preset(preset: Preset, text: &str) -> Option<String> {
             .or_else(|| module_hint(text)),
         Preset::Network => first_attr(text, &["interface", "network-protocol", "process"])
             .or_else(|| module_hint(text)),
+        Preset::Oslog => attr_value(text, "subsystem").or_else(|| module_hint(text)),
         Preset::File
         | Preset::Gpu
         | Preset::Audio
@@ -3945,6 +3994,27 @@ fn signpost_score(schema_name: &str, text: &str) -> Option<f64> {
     None
 }
 
+fn oslog_score(text: &str) -> Option<f64> {
+    let event = first_attr(text, &["message-type", "event-type"])
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let subsystem = attr_value(text, "subsystem").unwrap_or_default();
+    let mut score = match event.as_str() {
+        "fault" => 1000.0,
+        "error" => 700.0,
+        "warning" => 300.0,
+        "default" | "info" => 10.0,
+        _ => 1.0,
+    };
+    if !subsystem.is_empty() && !subsystem.starts_with("com.apple.") {
+        score += 100.0;
+    }
+    if attr_value(text, "message").is_some() {
+        score += 5.0;
+    }
+    Some(score)
+}
+
 fn network_score(text: &str) -> Option<f64> {
     let bytes_in = bytes_attr(text, &["bytes-in", "rx-bytes"]).unwrap_or(0.0);
     let bytes_out = bytes_attr(text, &["bytes-out", "tx-bytes"]).unwrap_or(0.0);
@@ -3969,12 +4039,22 @@ fn network_score(text: &str) -> Option<f64> {
 
 fn energy_score(text: &str) -> Option<f64> {
     let cpu = duration_ms_attr(text, &["cpu-total", "cpu-time", "duration-on-core"]).unwrap_or(0.0);
-    let disk = sum_bytes_attr(text, &["disk-bytes-read", "disk-bytes-written"]) / 1_048_576.0;
-    let wakeups = count_attr(text, &["idle-wakeups"]).unwrap_or(0.0);
-    if cpu + disk + wakeups == 0.0 {
+    let disk_mb = sum_bytes_attr(text, &["disk-bytes-read", "disk-bytes-written"]) / 1_048_576.0;
+    let disk_rate_mb = sum_bytes_attr(
+        text,
+        &[
+            "disk-bytes-read-per-second",
+            "disk-bytes-written-per-second",
+        ],
+    ) / 1_048_576.0;
+    let wakeups = count_attr(text, &["idle-wakeups", "interrupt-wakeups"]).unwrap_or(0.0);
+    let score = cpu * 10.0 + disk_rate_mb * 20.0 + disk_mb * 0.01 + wakeups * 5.0;
+    if score == 0.0 {
         None
+    } else if attr_value(text, "process").is_none() {
+        Some((score / 1000.0).max(0.001))
     } else {
-        Some(cpu + disk * 10.0 + wakeups * 5.0)
+        Some(score)
     }
 }
 
@@ -3993,12 +4073,22 @@ fn file_score(text: &str, time_ms: Option<f64>) -> Option<f64> {
     )
     .unwrap_or(0.0);
     let mut score = duration * 10.0 + bytes / 4096.0;
+    let lower = text.to_ascii_lowercase();
+    let errno_bad = attr_value(text, "errno")
+        .is_some_and(|value| !matches!(value.as_str(), "0" | "0x0" | "No" | "None"));
+    let explicit_error = attr_value(text, "error")
+        .is_some_and(|value| !matches!(value.as_str(), "0" | "0x0" | "No" | "None"));
+    let descriptive_problem = attr_value(text, "type")
+        .or_else(|| attr_value(text, "description"))
+        .is_some_and(|value| {
+            let value = value.to_ascii_lowercase();
+            contains_any(&value, &["antipattern", "error", "fault", "slow"])
+        });
+    if errno_bad || explicit_error || descriptive_problem || lower.contains("antipattern") {
+        score += 10_000.0;
+    }
     if text.contains("fd-open-backtrace=") && !text.contains("syscall=") {
         score /= 1000.0;
-    }
-    let lower = text.to_ascii_lowercase();
-    if contains_any(&lower, &["antipattern", "error", "fault", "slow"]) {
-        score += 10_000.0;
     }
     if score == 0.0 {
         None
@@ -4007,7 +4097,7 @@ fn file_score(text: &str, time_ms: Option<f64>) -> Option<f64> {
     }
 }
 
-fn gpu_score(text: &str, time_ms: Option<f64>) -> Option<f64> {
+fn gpu_score(schema_name: &str, text: &str, time_ms: Option<f64>) -> Option<f64> {
     let duration = duration_ms_attr(text, &["duration", "gpu-duration", "execution-duration"])
         .or(time_ms)
         .unwrap_or(0.0);
@@ -4017,9 +4107,19 @@ fn gpu_score(text: &str, time_ms: Option<f64>) -> Option<f64> {
     )
     .unwrap_or(0.0)
         / 1_048_576.0;
-    let mut score = duration * 10.0 + memory;
+    let resource_lifetime = schema_name
+        .to_ascii_lowercase()
+        .contains("resource-allocations")
+        || schema_name
+            .to_ascii_lowercase()
+            .contains("current-allocated-size");
+    let mut score = if resource_lifetime {
+        memory + duration / 1000.0
+    } else {
+        duration * 10.0 + memory
+    };
     let lower = text.to_ascii_lowercase();
-    if contains_any(&lower, &["error", "spill", "stalled", "wait"]) {
+    if !resource_lifetime && contains_any(&lower, &["error", "spill", "stalled", "wait"]) {
         score += 5_000.0;
     }
     if score == 0.0 {
@@ -4135,7 +4235,13 @@ fn energy_excerpt(text: &str) -> String {
     keyed_excerpt(
         text,
         &[
+            ("start", "t"),
+            ("duration", "dur"),
+            ("process", "proc"),
+            ("cpu-percent", "cpu%"),
             ("cpu-total", "cpu"),
+            ("disk-bytes-read-per-second", "diskR/s"),
+            ("disk-bytes-written-per-second", "diskW/s"),
             ("disk-bytes-read", "diskR"),
             ("disk-bytes-written", "diskW"),
             ("idle-wakeups", "wake"),
@@ -4714,13 +4820,6 @@ fn labeled_text_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 
 fn process_hint(text: &str) -> Option<String> {
     labeled_text_value(text, "process").map(clean_token)
-}
-
-fn pid_hint(text: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r#"\bpid=([0-9]+)"#).unwrap());
-    re.captures(text)
-        .and_then(|cap| cap.get(1).map(|m| format!("pid {}", m.as_str())))
 }
 
 fn compact_thread_display(thread: &str) -> String {

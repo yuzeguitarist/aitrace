@@ -114,7 +114,7 @@ Generate local Instruments fixtures on macOS:
 ./scripts/generate-fixtures.sh
 ```
 
-This compiles `fixtures/PerfProbe.swift` and records real Time Profiler / Allocations traces with `xctrace`. Generated `.trace` bundles and binaries are intentionally not committed.
+This compiles `fixtures/PerfProbe.swift` and records a real Time Profiler trace with `xctrace`. Set `AITRACE_FIXTURE_SYSTEM=1` to also record a large optional System Trace fixture. Generated `.trace` bundles and binaries are intentionally not committed.
 
 ## Release
 

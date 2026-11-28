@@ -14,12 +14,14 @@ xcrun xctrace record \
   --output fixtures/cpu.trace \
   --launch -- "$PWD/fixtures/PerfProbe" 4
 
-echo "recording Allocations fixture"
-rm -rf fixtures/alloc.trace
-xcrun xctrace record \
-  --template 'Allocations' \
-  --time-limit 3s \
-  --output fixtures/alloc.trace \
-  --launch -- "$PWD/fixtures/PerfProbe" 3
+if [[ "${AITRACE_FIXTURE_SYSTEM:-0}" == "1" ]]; then
+  echo "recording System Trace fixture (large; optional)"
+  rm -rf fixtures/system.trace
+  xcrun xctrace record \
+    --template 'System Trace' \
+    --time-limit 2s \
+    --output fixtures/system.trace \
+    --launch -- "$PWD/fixtures/PerfProbe" 2
+fi
 
-echo "generated fixtures/cpu.trace and fixtures/alloc.trace"
+echo "generated fixtures/cpu.trace"

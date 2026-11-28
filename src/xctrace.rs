@@ -3,7 +3,9 @@ use std::env;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::time::Duration;
 use tempfile::{Builder, TempDir};
+use wait_timeout::ChildExt;
 
 pub fn xcrun_path() -> Option<PathBuf> {
     which_in_path("xcrun")
@@ -73,8 +75,14 @@ pub fn export_toc(trace: &Path) -> Result<Vec<u8>> {
     }
 
     bail!(
-        "xctrace export --toc failed: {}",
-        compact_failure(&retry.status, &retry.stderr)
+        "{}",
+        append_run_issues(
+            trace,
+            format!(
+                "xctrace export --toc failed: {}",
+                compact_failure(&retry.status, &retry.stderr)
+            )
+        )
     );
 }
 
@@ -109,6 +117,10 @@ pub fn export_xpath(trace: &Path, xpath: &str) -> Result<Vec<u8>> {
         return Ok(xml);
     }
 
+    if String::from_utf8_lossy(&stderr).contains("xctrace export timed out") {
+        bail!("xctrace export --xpath timed out");
+    }
+
     let staged = stage_trace(trace)?;
     let staged_trace = staged.path().join("input.trace");
     let (retry_status, retry_xml, retry_stderr) = run_export_xpath(&staged_trace, xpath)?;
@@ -122,8 +134,14 @@ pub fn export_xpath(trace: &Path, xpath: &str) -> Result<Vec<u8>> {
         retry_stderr
     };
     bail!(
-        "xctrace export --xpath failed: {}",
-        compact_failure(&retry_status, &stderr)
+        "{}",
+        append_run_issues(
+            trace,
+            format!(
+                "xctrace export --xpath failed: {}",
+                compact_failure(&retry_status, &stderr)
+            )
+        )
     );
 }
 
@@ -133,10 +151,13 @@ fn run_export_xpath(trace: &Path, xpath: &str) -> Result<(ExitStatus, Vec<u8>, V
         .tempdir()
         .context("failed to create temporary directory for xctrace")?;
     let out_path = tmp.path().join("export.xml");
+    let err_path = tmp.path().join("export.stderr");
     let stdout = File::create(&out_path)
         .with_context(|| format!("failed to create {}", out_path.display()))?;
+    let stderr_file = File::create(&err_path)
+        .with_context(|| format!("failed to create {}", err_path.display()))?;
 
-    let output = Command::new("xcrun")
+    let mut child = Command::new("xcrun")
         .env("TMPDIR", tmp.path())
         .arg("xctrace")
         .arg("export")
@@ -146,23 +167,91 @@ fn run_export_xpath(trace: &Path, xpath: &str) -> Result<(ExitStatus, Vec<u8>, V
         .arg("--xpath")
         .arg(xpath)
         .stdout(Stdio::from(stdout))
-        .stderr(Stdio::piped())
+        .stderr(Stdio::from(stderr_file))
         .spawn()
         .with_context(|| {
             format!(
                 "failed to launch xcrun xctrace export --xpath for {}",
                 trace.display()
             )
-        })?
-        .wait_with_output()
-        .context("failed to wait for xcrun xctrace export --xpath")?;
+        })?;
+
+    let timeout = export_timeout();
+    let status = match child
+        .wait_timeout(timeout)
+        .context("failed to wait for xcrun xctrace export --xpath")?
+    {
+        Some(status) => status,
+        None => {
+            let _ = child.kill();
+            let status = child
+                .wait()
+                .context("failed to reap timed-out xctrace export")?;
+            let mut stderr = fs::read(&err_path).unwrap_or_default();
+            if !stderr.is_empty() && !stderr.ends_with(b"\n") {
+                stderr.push(b'\n');
+            }
+            stderr.extend(
+                format!("xctrace export timed out after {}s", timeout.as_secs()).into_bytes(),
+            );
+            return Ok((status, Vec::new(), stderr));
+        }
+    };
 
     let xml = if out_path.exists() {
         fs::read(&out_path).with_context(|| format!("failed to read {}", out_path.display()))?
     } else {
         Vec::new()
     };
-    Ok((output.status, xml, output.stderr))
+    let stderr = fs::read(&err_path).unwrap_or_default();
+    Ok((status, xml, stderr))
+}
+
+fn export_timeout() -> Duration {
+    let secs = std::env::var("AITRACE_XCTRACE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .unwrap_or(20);
+    Duration::from_secs(secs)
+}
+
+pub fn run_issue_messages(trace: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(trace) else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() || !path.extension().is_some_and(|ext| ext == "run") {
+            continue;
+        }
+        let db = path.join("RunIssues.storedata");
+        if !db.is_file() {
+            continue;
+        }
+        if let Ok(conn) = rusqlite::Connection::open(&db) {
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT ZMESSAGE FROM ZISSUE WHERE ZMESSAGE IS NOT NULL LIMIT 3")
+            {
+                if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+                    let messages = rows.flatten().collect::<Vec<_>>();
+                    if !messages.is_empty() {
+                        return messages;
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn append_run_issues(trace: &Path, message: String) -> String {
+    let issues = run_issue_messages(trace);
+    if issues.is_empty() {
+        message
+    } else {
+        format!("{message}; run issues: {}", issues.join(" | "))
+    }
 }
 
 pub fn compact_stderr(stderr: &[u8]) -> String {

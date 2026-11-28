@@ -16,12 +16,14 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::thread;
 
-const RAW_TABLE_STORE_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+const RAW_TABLE_STORE_LIMIT_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Serialize)]
 struct InspectOutput {
     kind: &'static str,
     trace: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    template: Option<String>,
     runs: Vec<crate::toc::RunRef>,
     schemas: Vec<InspectSchema>,
     available_views: Vec<String>,
@@ -131,6 +133,7 @@ struct Finding {
     schema: String,
     evidence: String,
     excerpt: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     next: String,
 }
 
@@ -193,8 +196,12 @@ pub fn inspect(trace: PathBuf, format: OutputFormat, limit: usize) -> Result<()>
     validate_trace(&trace)?;
     let toc_xml = xctrace::export_toc(&trace)?;
     let toc = toc::parse_toc(&toc_xml)?;
+    let template = toc
+        .template_name
+        .clone()
+        .or_else(|| detect_template_name(&trace));
     let available_views = available_views(&toc.schemas);
-    let available_views = prioritize_views_for_trace(available_views, &toc.schemas);
+    let available_views = prioritize_views_for_trace(available_views, template.as_deref());
     let runs = toc.runs;
     let mut schemas = toc.schemas;
     schemas.truncate(limit);
@@ -219,6 +226,7 @@ pub fn inspect(trace: PathBuf, format: OutputFormat, limit: usize) -> Result<()>
     let output = InspectOutput {
         kind: "aitrace.inspect.v1",
         trace: trace_s.clone(),
+        template,
         runs,
         schemas: schemas
             .into_iter()
@@ -373,6 +381,30 @@ pub fn summary(
         findings_from_rows(preset, &trace, rows, budget / limit.max(1).max(2))
     };
     let indexed_rows = cache::row_count_scoped(&conn, Some(preset), resolved_run.as_deref())?;
+    let empty = findings.is_empty();
+    let note = if empty && indexed_rows == 0 {
+        "no rows captured for this preset; run inspect and choose another available view"
+            .to_string()
+    } else if empty {
+        "rows exist but filters hid them; retry without target/thread or inspect other views"
+            .to_string()
+    } else {
+        "schema-aware compact summary; use evidence IDs for drill/raw".to_string()
+    };
+    let mut next_commands = findings
+        .iter()
+        .take(3)
+        .map(|f| {
+            format!(
+                "aitrace drill {} {} --budget 1000",
+                shell_quote(&trace),
+                f.evidence
+            )
+        })
+        .collect::<Vec<_>>();
+    if empty {
+        next_commands.push(format!("aitrace inspect {}", shell_quote(&trace)));
+    }
     let mut output = SummaryOutput {
         kind: "aitrace.summary.v1",
         trace: trace.display().to_string(),
@@ -390,19 +422,9 @@ pub fn summary(
             shown_findings: findings.len(),
             budget_chars: budget,
             hidden_system_frames: if hide_system { "folded" } else { "shown" },
-            note: "schema-aware compact summary; use evidence IDs for drill/raw".to_string(),
+            note,
         },
-        next_commands: findings
-            .iter()
-            .take(1)
-            .map(|f| {
-                format!(
-                    "aitrace drill {} {} --budget 1000",
-                    shell_quote(&trace),
-                    f.evidence
-                )
-            })
-            .collect(),
+        next_commands,
         findings,
     };
     trim_summary_to_budget(&mut output, budget, format);
@@ -650,16 +672,21 @@ pub fn drill(
     no_auto_index: bool,
     format: OutputFormat,
 ) -> Result<()> {
-    let (conn, _, _) = ensure_index_for(&trace, Some(preset), no_auto_index, None)?;
-    let evidence = if is_evidence_id_input(&id) {
-        normalize_evidence_input(&id)
+    let input_evidence = is_evidence_id_input(&id).then(|| normalize_evidence_input(&id));
+    let effective_preset = input_evidence
+        .as_deref()
+        .and_then(preset_from_evidence)
+        .unwrap_or(preset);
+    let (conn, _, _) = ensure_index_for(&trace, Some(effective_preset), no_auto_index, None)?;
+    let evidence = if let Some(evidence) = input_evidence {
+        evidence
     } else {
         resolve_finding_id(&conn, preset, &trace, &id)?
     };
 
     let row = cache::row_by_evidence(&conn, &evidence)?;
     let (focus, nearby_evidence) = if let Some(row) = row {
-        let focus = finding_from_row(preset, &trace, &row, 1, budget / 2);
+        let focus = finding_from_row(effective_preset, &trace, &row, 1, budget / 2);
         let nearby = cache::neighboring_rows(&conn, &row, depth)?
             .into_iter()
             .map(|row| RowExcerpt {
@@ -708,9 +735,25 @@ pub fn raw(
     no_auto_index: bool,
     format: OutputFormat,
 ) -> Result<()> {
-    let (conn, _, _) = ensure_index_for(&trace, None, no_auto_index, None)?;
     let evidence = normalize_evidence_input(&evidence);
-    let raw = cache::raw_fragment(&conn, &evidence)?;
+    let preset = preset_from_evidence(&evidence);
+    let (conn, _, _) = ensure_index_for(&trace, preset, no_auto_index, None)?;
+    let mut raw = cache::raw_fragment(&conn, &evidence)?;
+    if raw.is_none() {
+        if let Some(row_index) = row_index_from_evidence(&evidence) {
+            if let Some((table_evidence, _)) = evidence.rsplit_once(':') {
+                if let Some(table_raw) = cache::raw_fragment(&conn, table_evidence)? {
+                    if let Some(row_xml) = extract_xml_row(&table_raw.text, row_index) {
+                        raw = Some(cache::RawFragment {
+                            evidence_id: evidence.clone(),
+                            kind: "row".to_string(),
+                            text: row_xml,
+                        });
+                    }
+                }
+            }
+        }
+    }
     let row = cache::row_by_evidence(&conn, &evidence)?;
     let nearby = if context > 0 {
         if let Some(row) = row.as_ref() {
@@ -927,7 +970,10 @@ fn export_schemas_parallel(
                 thread::spawn(move || {
                     let result =
                         xctrace::export_xpath(&trace, &schema.suggested_xpath).and_then(|xml| {
-                            let rows = parse_rows(&xml, limit_rows_per_table)?;
+                            let rows = parse_rows(
+                                &xml,
+                                row_limit_for_schema(&schema, limit_rows_per_table),
+                            )?;
                             Ok((xml, rows))
                         });
                     (schema, result)
@@ -953,6 +999,20 @@ fn export_schemas_parallel(
     }
 
     out
+}
+
+fn row_limit_for_schema(schema: &SchemaRef, configured: usize) -> usize {
+    let name = schema.schema_name.to_ascii_lowercase();
+    if matches!(
+        name.as_str(),
+        "time-profile" | "cpu-profile" | "time-sample"
+    ) {
+        configured.max(100_000)
+    } else if name == "kdebug" || name.contains("signpost") {
+        configured.min(5_000)
+    } else {
+        configured
+    }
 }
 
 fn export_jobs() -> usize {
@@ -1035,7 +1095,7 @@ fn ensure_index_for(
             resolved_run.as_deref(),
             toc_for_build,
             &cache_info,
-            200_000,
+            10_000,
             false,
         )?;
     }
@@ -1148,6 +1208,41 @@ fn matching_schemas(schemas: &[SchemaRef], preset: Preset) -> Vec<&SchemaRef> {
         }
     }
 
+    let domain_primary = match preset {
+        Preset::File => schemas
+            .iter()
+            .filter(|schema| is_primary_file_schema(&schema.schema_name))
+            .collect::<Vec<_>>(),
+        Preset::Network => schemas
+            .iter()
+            .filter(|schema| is_primary_network_schema(&schema.schema_name))
+            .collect::<Vec<_>>(),
+        Preset::Gpu => schemas
+            .iter()
+            .filter(|schema| is_primary_gpu_schema(&schema.schema_name))
+            .collect::<Vec<_>>(),
+        Preset::Audio => schemas
+            .iter()
+            .filter(|schema| is_primary_audio_schema(&schema.schema_name))
+            .collect::<Vec<_>>(),
+        Preset::Concurrency => schemas
+            .iter()
+            .filter(|schema| is_primary_concurrency_schema(&schema.schema_name))
+            .collect::<Vec<_>>(),
+        Preset::Data => schemas
+            .iter()
+            .filter(|schema| is_primary_data_schema(&schema.schema_name))
+            .collect::<Vec<_>>(),
+        Preset::Ai => schemas
+            .iter()
+            .filter(|schema| is_primary_ai_schema(&schema.schema_name))
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    if !domain_primary.is_empty() {
+        return domain_primary;
+    }
+
     schemas
         .iter()
         .filter(|schema| {
@@ -1158,6 +1253,73 @@ fn matching_schemas(schemas: &[SchemaRef], preset: Preset) -> Vec<&SchemaRef> {
             )
         })
         .collect()
+}
+
+fn is_primary_file_schema(schema_name: &str) -> bool {
+    matches!(
+        schema_name.to_ascii_lowercase().as_str(),
+        "fssyscall"
+            | "diskioroutines"
+            | "diskiolatencyaverages"
+            | "detectedfsantipatterns"
+            | "filedescriptortimeslices"
+    )
+}
+
+fn is_primary_network_schema(schema_name: &str) -> bool {
+    let name = schema_name.to_ascii_lowercase();
+    name.starts_with("network-connection")
+        || name == "networkconnectionstats"
+        || (name.starts_with("com-apple-cfnetwork-") && !name.ends_with("-drawables"))
+}
+
+fn is_primary_gpu_schema(schema_name: &str) -> bool {
+    let name = schema_name.to_ascii_lowercase();
+    name.contains("command-buffer-completed")
+        || name.contains("gpu-intervals")
+        || name.contains("gpu-execution-points")
+        || name.contains("shader-profiler")
+        || name.contains("gpu-counter")
+        || name.contains("resource-allocations")
+        || name.contains("current-allocated-size")
+        || name.contains("application-intervals")
+        || name.contains("driver-intervals")
+        || name.starts_with("ane-hw")
+        || name.starts_with("mps-hw")
+        || name.starts_with("metal-perf-overview")
+        || name == "odieprofile"
+}
+
+fn is_primary_audio_schema(schema_name: &str) -> bool {
+    let name = schema_name.to_ascii_lowercase();
+    name.starts_with("audio-hal-io-cycle")
+        || name.starts_with("audio-hal-client-io-cycle")
+        || name.starts_with("audio-hal-zero-timestamp")
+}
+
+fn is_primary_concurrency_schema(schema_name: &str) -> bool {
+    let name = schema_name.to_ascii_lowercase();
+    (name.starts_with("swifttask") || name.starts_with("swiftactor")) && !name.contains("count")
+}
+
+fn is_primary_data_schema(schema_name: &str) -> bool {
+    schema_name.to_ascii_lowercase().starts_with("core-data-")
+}
+
+fn is_primary_ai_schema(schema_name: &str) -> bool {
+    let name = schema_name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "modelloadingtable"
+            | "modelinferencetable"
+            | "sessiontable"
+            | "tooltable"
+            | "fmeventtable"
+            | "requesttable"
+            | "instructionstable"
+            | "odieprofile"
+    ) || name.starts_with("ane-hw")
+        || name.starts_with("mps-hw")
 }
 
 fn is_animation_schema(schema_name: &str, name: Option<&str>) -> bool {
@@ -1203,7 +1365,13 @@ fn is_primary_ui_schema(schema_name: &str) -> bool {
     let name = schema_name.to_ascii_lowercase();
     matches!(
         name.as_str(),
-        "hitches" | "hitches-updates" | "swiftui-update" | "swiftui-causes"
+        "hitches"
+            | "hitches-updates"
+            | "swiftui-update"
+            | "swiftui-updates"
+            | "swiftui-causes"
+            | "swiftui-full-causes"
+            | "swiftui-layout-updates"
     )
 }
 
@@ -1282,14 +1450,9 @@ fn is_ui_schema(schema_name: &str, name: Option<&str>) -> bool {
             "uikit",
             "appkit",
             "layout",
-            "render",
             "display-compositor",
             "display-surface",
-            "runloop",
-            "run-loop",
-            "main-thread",
             "hitch",
-            "hang",
             "visual-chain",
             "visual-connection",
         ],
@@ -1320,35 +1483,93 @@ fn available_views(schemas: &[SchemaRef]) -> Vec<String> {
     views
 }
 
-fn prioritize_views_for_trace(mut views: Vec<String>, schemas: &[SchemaRef]) -> Vec<String> {
-    if schemas
-        .iter()
-        .any(|schema| is_animation_schema(&schema.schema_name, schema.name.as_deref()))
-    {
-        if let Some(pos) = views.iter().position(|view| view == "animation") {
-            let animation = views.remove(pos);
-            views.insert(0, animation);
+fn prioritize_views_for_trace(mut views: Vec<String>, template: Option<&str>) -> Vec<String> {
+    let priority = match template {
+        Some("Activity Monitor") => &["energy", "health", "memory", "file", "network"][..],
+        Some("Allocations") | Some("Game Memory") | Some("Leaks") => {
+            &["memory", "cpu", "diagnostics", "thread-state"][..]
+        }
+        Some("Animation Hitches") | Some("SwiftUI") => {
+            &["animation", "ui", "gpu", "cpu", "thread-state"][..]
+        }
+        Some("App Launch") => &["launch", "file", "cpu", "thread-state", "diagnostics"][..],
+        Some("Audio System Trace") => &["audio", "cpu", "thread-state", "diagnostics", "oslog"][..],
+        Some("CPU Counters") | Some("CPU Profiler") => {
+            &["cpu-counters", "cpu", "diagnostics", "thread-state"][..]
+        }
+        Some("Core AI") | Some("Foundation Models") => {
+            &["ai", "gpu", "cpu", "oslog", "diagnostics"][..]
+        }
+        Some("Data Persistence") => &["data", "file", "oslog", "diagnostics"][..],
+        Some("File Activity") => &["file", "diagnostics", "thread-state", "cpu"][..],
+        Some("Game Performance")
+        | Some("Game Performance Overview")
+        | Some("Metal System Trace")
+        | Some("RealityKit Trace") => &["gpu", "cpu", "memory", "thread-state", "power"][..],
+        Some("Logging") => &["oslog", "poi", "diagnostics"][..],
+        Some("Network") => &["network", "file", "diagnostics", "thread-state"][..],
+        Some("Power Profiler") => &["power", "energy", "health", "cpu"][..],
+        Some("Processor Trace") | Some("System Trace") => &[
+            "diagnostics",
+            "cpu",
+            "thread-state",
+            "file",
+            "memory",
+            "power",
+            "oslog",
+        ][..],
+        Some("Swift Concurrency") => &["concurrency", "thread-state", "cpu", "diagnostics"][..],
+        Some("Time Profiler") => &["cpu", "thread-state", "diagnostics", "memory"][..],
+        _ => &[][..],
+    };
+
+    let mut ordered = Vec::new();
+    for wanted in priority {
+        if let Some(pos) = views.iter().position(|view| view == wanted) {
+            ordered.push(views.remove(pos));
         }
     }
-    if schemas
+    ordered.extend(views);
+    ordered
+}
+
+fn detect_template_name(trace: &Path) -> Option<String> {
+    const TEMPLATES: &[&str] = &[
+        "Game Performance Overview",
+        "Foundation Models",
+        "Swift Concurrency",
+        "Animation Hitches",
+        "Activity Monitor",
+        "Metal System Trace",
+        "Audio System Trace",
+        "Data Persistence",
+        "Game Performance",
+        "Power Profiler",
+        "Processor Trace",
+        "RealityKit Trace",
+        "System Trace",
+        "Time Profiler",
+        "Game Memory",
+        "App Launch",
+        "CPU Counters",
+        "CPU Profiler",
+        "File Activity",
+        "Core AI",
+        "Network",
+        "Logging",
+        "Leaks",
+        "Allocations",
+        "SwiftUI",
+    ];
+    let bytes = fs::read(trace.join("form.template")).ok()?;
+    TEMPLATES
         .iter()
-        .any(|schema| is_ui_schema(&schema.schema_name, schema.name.as_deref()))
-    {
-        if let Some(pos) = views.iter().position(|view| view == "ui") {
-            let ui = views.remove(pos);
-            views.insert(0, ui);
-        }
-    }
-    if schemas
-        .iter()
-        .any(|schema| schema.schema_name == "allocations.statistics")
-    {
-        if let Some(pos) = views.iter().position(|view| view == "memory") {
-            let memory = views.remove(pos);
-            views.insert(0, memory);
-        }
-    }
-    views
+        .find(|template| {
+            bytes
+                .windows(template.len())
+                .any(|window| window == template.as_bytes())
+        })
+        .map(|template| (*template).to_string())
 }
 
 #[derive(Debug)]
@@ -1396,6 +1617,7 @@ impl XmlNode {
 }
 
 fn parse_rows(xml: &[u8], limit: usize) -> Result<Vec<ParsedRow>> {
+    let columns = parse_schema_columns(xml)?;
     let mut reader = Reader::from_reader(Cursor::new(xml));
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
@@ -1414,8 +1636,14 @@ fn parse_rows(xml: &[u8], limit: usize) -> Result<Vec<ParsedRow>> {
             Event::Empty(e) => {
                 if !stack.is_empty() || e.name().as_ref() == b"row" {
                     let node = XmlNode::new(&e);
-                    if finish_xml_node(node, &mut stack, &mut refs, &mut rows, &mut row_index)
-                        && rows.len() >= limit
+                    if finish_xml_node(
+                        node,
+                        &mut stack,
+                        &mut refs,
+                        &mut rows,
+                        &mut row_index,
+                        &columns,
+                    ) && rows.len() >= limit
                     {
                         break;
                     }
@@ -1442,8 +1670,14 @@ fn parse_rows(xml: &[u8], limit: usize) -> Result<Vec<ParsedRow>> {
             }
             Event::End(_) => {
                 if let Some(node) = stack.pop() {
-                    if finish_xml_node(node, &mut stack, &mut refs, &mut rows, &mut row_index)
-                        && rows.len() >= limit
+                    if finish_xml_node(
+                        node,
+                        &mut stack,
+                        &mut refs,
+                        &mut rows,
+                        &mut row_index,
+                        &columns,
+                    ) && rows.len() >= limit
                     {
                         break;
                     }
@@ -1464,12 +1698,13 @@ fn finish_xml_node(
     refs: &mut HashMap<String, String>,
     rows: &mut Vec<ParsedRow>,
     row_index: &mut usize,
+    columns: &[String],
 ) -> bool {
     if node.name == "row" && stack.is_empty() {
         *row_index += 1;
         rows.push(ParsedRow {
             row_index: *row_index,
-            flat_text: flatten_xml_row(&node, refs),
+            flat_text: flatten_xml_row(&node, refs, columns),
         });
         return true;
     }
@@ -1483,21 +1718,84 @@ fn finish_xml_node(
     false
 }
 
-fn flatten_xml_row(row: &XmlNode, refs: &HashMap<String, String>) -> String {
+fn flatten_xml_row(row: &XmlNode, refs: &HashMap<String, String>, columns: &[String]) -> String {
     let mut parts = xml_attr_parts(row, &["id", "ref"]);
-    for child in &row.children {
+    for (index, child) in row.children.iter().enumerate() {
         let value = canonical_xml_node(child, refs);
         if value.is_empty() {
             continue;
         }
-        let label = if child.name == "tagged-backtrace" {
-            "stack"
-        } else {
-            child.name.as_str()
-        };
+        let label = columns.get(index).map(String::as_str).unwrap_or_else(|| {
+            if child.name == "tagged-backtrace" {
+                "stack"
+            } else {
+                child.name.as_str()
+            }
+        });
         parts.push(format!("{label}={value}"));
     }
     output::one_line(&parts.join(" "))
+}
+
+fn parse_schema_columns(xml: &[u8]) -> Result<Vec<String>> {
+    let mut reader = Reader::from_reader(Cursor::new(xml));
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut in_col = false;
+    let mut field = "";
+    let mut mnemonic = String::new();
+    let mut display_name = String::new();
+    let mut engineering_type = String::new();
+    let mut columns = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf)? {
+            Event::Start(e) => match e.name().as_ref() {
+                b"col" => {
+                    in_col = true;
+                    mnemonic.clear();
+                    display_name.clear();
+                    engineering_type.clear();
+                }
+                b"mnemonic" if in_col => field = "mnemonic",
+                b"name" if in_col => field = "name",
+                b"engineering-type" if in_col => field = "engineering-type",
+                _ => {}
+            },
+            Event::Text(e) if in_col => {
+                let raw = String::from_utf8_lossy(e.as_ref());
+                let text = quick_xml::escape::unescape(&raw)
+                    .map(|text| text.into_owned())
+                    .unwrap_or_else(|_| raw.into_owned());
+                match field {
+                    "mnemonic" => mnemonic.push_str(text.trim()),
+                    "name" => display_name.push_str(text.trim()),
+                    "engineering-type" => engineering_type.push_str(text.trim()),
+                    _ => {}
+                }
+            }
+            Event::End(e) => match e.name().as_ref() {
+                b"mnemonic" | b"name" | b"engineering-type" => field = "",
+                b"col" if in_col => {
+                    let label = if !mnemonic.is_empty() {
+                        mnemonic.clone()
+                    } else if !display_name.is_empty() {
+                        display_name.to_ascii_lowercase().replace(' ', "-")
+                    } else {
+                        engineering_type.clone()
+                    };
+                    columns.push(label);
+                    in_col = false;
+                }
+                b"schema" => break,
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(columns)
 }
 
 fn xml_attr_parts(node: &XmlNode, skip: &[&str]) -> Vec<String> {
@@ -1673,8 +1971,8 @@ fn indexed_row_from_parsed(
         module_hint: module_hint_for_preset(preset, &flat_text),
         thread_hint: thread_hint(&flat_text),
         score: score_for_output(preset, score),
-        percent_hint,
-        time_ms_hint,
+        percent_hint: percent_hint.map(round2),
+        time_ms_hint: time_ms_hint.map(round2),
         flat_text,
     }
 }
@@ -1705,7 +2003,7 @@ struct CpuAgg {
 }
 
 fn cpu_findings_from_rows(
-    trace: &Path,
+    _trace: &Path,
     rows: Vec<IndexedRow>,
     limit: usize,
     excerpt_budget: usize,
@@ -1745,11 +2043,7 @@ fn cpu_findings_from_rows(
                 ),
                 excerpt_budget.max(96),
             ),
-            next: format!(
-                "aitrace drill {} {} --depth 8 --budget 1000",
-                shell_quote(trace),
-                row.first_evidence
-            ),
+            next: String::new(),
         })
         .collect()
 }
@@ -2517,7 +2811,10 @@ fn trim_summary_to_budget(output: &mut SummaryOutput, budget: usize, format: Out
     }
     output.coverage.shown_findings = output.findings.len();
     if output.findings.is_empty() {
-        output.next_commands.clear();
+        output.next_commands = vec![format!(
+            "aitrace inspect {}",
+            shell_quote(Path::new(&output.trace))
+        )];
     }
 }
 
@@ -2629,6 +2926,36 @@ fn remove_farthest_nearby_row(output: &mut DrillOutput) {
     }
 }
 
+fn extract_xml_row(xml: &str, wanted_row_index: usize) -> Option<String> {
+    let bytes = xml.as_bytes();
+    let mut search_from = 0usize;
+    let mut row_index = 0usize;
+    while search_from + 4 < bytes.len() {
+        let start = xml[search_from..]
+            .find("<row")
+            .map(|pos| search_from + pos)?;
+        let after = bytes.get(start + 4).copied()?;
+        if after != b'>' && after != b'/' && !after.is_ascii_whitespace() {
+            search_from = start + 4;
+            continue;
+        }
+        row_index += 1;
+        let open_end = xml[start..].find('>').map(|pos| start + pos)?;
+        let end = if xml[..open_end].ends_with('/') {
+            open_end + 1
+        } else {
+            xml[open_end..]
+                .find("</row>")
+                .map(|pos| open_end + pos + "</row>".len())?
+        };
+        if row_index == wanted_row_index {
+            return Some(xml[start..end].to_string());
+        }
+        search_from = end;
+    }
+    None
+}
+
 fn row_index_from_evidence(evidence: &str) -> Option<usize> {
     evidence.rsplit(':').next()?.parse().ok()
 }
@@ -2689,7 +3016,7 @@ fn evidence_from_line(line: &str) -> Option<String> {
 
 fn finding_from_row(
     preset: Preset,
-    trace: &Path,
+    _trace: &Path,
     row: &IndexedRow,
     index: usize,
     excerpt_budget: usize,
@@ -2727,6 +3054,83 @@ fn finding_from_row(
         Preset::Poi => poi_excerpt(&row.flat_text),
         Preset::ThreadState => thread_state_excerpt(&row.flat_text),
         Preset::Ui => ui_excerpt(&row.flat_text),
+        Preset::Network => network_excerpt(&row.flat_text),
+        Preset::Energy => energy_excerpt(&row.flat_text),
+        Preset::File => file_excerpt(&row.flat_text),
+        Preset::Gpu => keyed_excerpt(
+            &row.flat_text,
+            &[
+                ("duration", "dur"),
+                ("label", "obj"),
+                ("name", "name"),
+                ("encoder", "enc"),
+                ("allocated-size", "mem"),
+                ("size-in-bytes", "mem"),
+                ("error", "err"),
+            ],
+        ),
+        Preset::Audio => keyed_excerpt(
+            &row.flat_text,
+            &[
+                ("duration", "dur"),
+                ("device", "dev"),
+                ("stream", "stream"),
+                ("jitter", "jitter"),
+                ("error", "err"),
+                ("load", "load"),
+            ],
+        ),
+        Preset::Concurrency => keyed_excerpt(
+            &row.flat_text,
+            &[
+                ("duration", "dur"),
+                ("actor", "actor"),
+                ("count", "count"),
+                ("tasks", "tasks"),
+                ("state", "state"),
+            ],
+        ),
+        Preset::Data => keyed_excerpt(
+            &row.flat_text,
+            &[
+                ("duration", "dur"),
+                ("entity", "entity"),
+                ("request", "req"),
+                ("predicate", "pred"),
+                ("count", "count"),
+                ("fault", "fault"),
+            ],
+        ),
+        Preset::Ai => keyed_excerpt(
+            &row.flat_text,
+            &[
+                ("duration", "dur"),
+                ("model", "model"),
+                ("session", "session"),
+                ("request", "req"),
+                ("tokens", "tokens"),
+                ("error", "err"),
+            ],
+        ),
+        Preset::Power => keyed_excerpt(
+            &row.flat_text,
+            &[
+                ("power", "power"),
+                ("energy", "energy"),
+                ("duration", "dur"),
+                ("metric", "metric"),
+                ("value", "value"),
+            ],
+        ),
+        Preset::Launch => keyed_excerpt(
+            &row.flat_text,
+            &[
+                ("duration", "dur"),
+                ("phase", "phase"),
+                ("activity", "activity"),
+                ("process", "proc"),
+            ],
+        ),
         _ => row.flat_text.clone(),
     };
     Finding {
@@ -2742,11 +3146,7 @@ fn finding_from_row(
         schema: row.schema_name.clone(),
         evidence: row.evidence_id.clone(),
         excerpt: output::truncate_chars(&excerpt, excerpt_budget.max(96)),
-        next: format!(
-            "aitrace drill {} {} --depth 8 --budget 1000",
-            shell_quote(trace),
-            row.evidence_id
-        ),
+        next: String::new(),
     }
 }
 
@@ -2920,7 +3320,24 @@ fn preset_evidence_code(preset: Preset) -> &'static str {
         Preset::ThreadState => "ts",
         Preset::Ui => "u",
         Preset::Oslog => "l",
+        Preset::File => "f",
+        Preset::Network => "n",
+        Preset::Gpu => "g",
+        Preset::Audio => "au",
+        Preset::Power => "pw",
+        Preset::Launch => "la",
+        Preset::Concurrency => "cy",
+        Preset::Data => "da",
+        Preset::Ai => "ai",
     }
+}
+
+fn preset_from_evidence(evidence: &str) -> Option<Preset> {
+    let code = evidence.split(':').next()?;
+    Preset::all_index_presets()
+        .iter()
+        .copied()
+        .find(|preset| preset_evidence_code(*preset) == code)
 }
 
 fn preset_from_long_name(name: &str) -> Option<Preset> {
@@ -3105,6 +3522,16 @@ fn score_row_for_preset(
         Preset::ThreadState => time_ms.unwrap_or(base),
         Preset::Poi => time_ms.unwrap_or(base),
         Preset::Ui => ui_score(text, percent, time_ms).unwrap_or(base),
+        Preset::Network => network_score(text).unwrap_or(base),
+        Preset::Energy => energy_score(text).unwrap_or(base),
+        Preset::File => file_score(text, time_ms).unwrap_or(base),
+        Preset::Gpu => gpu_score(text, time_ms).unwrap_or(base),
+        Preset::Audio => audio_score(text, time_ms).unwrap_or(base),
+        Preset::Concurrency => concurrency_score(text, time_ms).unwrap_or(base),
+        Preset::Data => data_score(text, time_ms).unwrap_or(base),
+        Preset::Ai => ai_score(text, time_ms).unwrap_or(base),
+        Preset::Power => power_score(text).unwrap_or(base),
+        Preset::Launch => launch_score(text, time_ms).unwrap_or(base),
         _ => base,
     }
 }
@@ -3119,6 +3546,28 @@ fn symbol_hint_for_preset(preset: Preset, text: &str) -> Option<String> {
         Preset::Poi => poi_title_hint(text).or_else(|| symbol_hint(text)),
         Preset::ThreadState => thread_state_title_hint(text).or_else(|| symbol_hint(text)),
         Preset::Ui => ui_title_hint(text).or_else(|| symbol_hint(text)),
+        Preset::Network => first_attr(
+            text,
+            &["process", "description", "remote-address", "interface"],
+        )
+        .or_else(|| symbol_hint(text)),
+        Preset::File => file_title_hint(text).or_else(|| symbol_hint(text)),
+        Preset::Gpu => first_attr(text, &["process", "label", "name", "encoder", "shader"])
+            .or_else(|| symbol_hint(text)),
+        Preset::Audio => {
+            first_attr(text, &["process", "device", "stream", "name"]).or_else(|| symbol_hint(text))
+        }
+        Preset::Concurrency => {
+            first_attr(text, &["tasks", "task", "actor", "process"]).or_else(|| symbol_hint(text))
+        }
+        Preset::Data => first_attr(text, &["entity", "request", "predicate", "process", "name"])
+            .or_else(|| symbol_hint(text)),
+        Preset::Ai => first_attr(text, &["model", "session", "request", "process", "name"])
+            .or_else(|| symbol_hint(text)),
+        Preset::Power => {
+            first_attr(text, &["process", "metric", "name"]).or_else(|| symbol_hint(text))
+        }
+        Preset::Launch => first_attr(text, &["process", "name"]).or_else(|| symbol_hint(text)),
         _ => symbol_hint(text).map(|symbol| normalize_swift_symbol(&symbol)),
     }
 }
@@ -3137,6 +3586,16 @@ fn module_hint_for_preset(preset: Preset, text: &str) -> Option<String> {
         Preset::Ui => attr_value(text, "process")
             .or_else(|| attr_value(text, "subsystem"))
             .or_else(|| module_hint(text)),
+        Preset::Network => first_attr(text, &["interface", "network-protocol", "process"])
+            .or_else(|| module_hint(text)),
+        Preset::File
+        | Preset::Gpu
+        | Preset::Audio
+        | Preset::Concurrency
+        | Preset::Data
+        | Preset::Ai
+        | Preset::Power
+        | Preset::Launch => attr_value(text, "process").or_else(|| module_hint(text)),
         _ => module_hint(text),
     }
 }
@@ -3167,13 +3626,321 @@ fn numeric_attr(text: &str, keys: &[&str]) -> Option<f64> {
     })
 }
 
+fn first_attr(text: &str, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| attr_value(text, key))
+}
+
+fn keyed_excerpt(text: &str, keys: &[(&str, &str)]) -> String {
+    let parts = keys
+        .iter()
+        .filter_map(|(key, short)| attr_value(text, key).map(|value| format!("{short}={value}")))
+        .collect::<Vec<_>>();
+    if parts.is_empty() {
+        text.to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn unit_number(text: &str, key: &str) -> Option<(f64, String)> {
+    let value = attr_value(text, key)?;
+    let mut number = String::new();
+    let mut unit = String::new();
+    let mut in_unit = false;
+    for ch in value.chars() {
+        if !in_unit && (ch.is_ascii_digit() || ch == '.') {
+            number.push(ch);
+        } else if !ch.is_whitespace() {
+            in_unit = true;
+            unit.push(ch);
+        }
+    }
+    number.parse::<f64>().ok().map(|number| (number, unit))
+}
+
+fn bytes_attr(text: &str, keys: &[&str]) -> Option<f64> {
+    keys.iter().find_map(|key| {
+        unit_number(text, key).map(|(value, unit)| {
+            let lower = unit.to_ascii_lowercase();
+            let multiplier = match lower.as_str() {
+                "kib" | "kb" => 1_024.0,
+                "mib" | "mb" => 1_048_576.0,
+                "gib" | "gb" => 1_073_741_824.0,
+                "tib" | "tb" => 1_099_511_627_776.0,
+                _ => 1.0,
+            };
+            value * multiplier
+        })
+    })
+}
+
+fn sum_bytes_attr(text: &str, keys: &[&str]) -> f64 {
+    keys.iter()
+        .filter_map(|key| bytes_attr(text, &[*key]))
+        .sum()
+}
+
+fn duration_ms_attr(text: &str, keys: &[&str]) -> Option<f64> {
+    keys.iter().find_map(|key| {
+        unit_number(text, key).map(|(value, unit)| match unit.to_ascii_lowercase().as_str() {
+            "ns" => value / 1_000_000.0,
+            "µs" | "us" => value / 1_000.0,
+            "s" => value * 1_000.0,
+            _ => value,
+        })
+    })
+}
+
+fn count_attr(text: &str, keys: &[&str]) -> Option<f64> {
+    keys.iter().find_map(|key| numeric_attr(text, &[*key]))
+}
+
+fn file_title_hint(text: &str) -> Option<String> {
+    for key in ["path", "vnode-path"] {
+        if let Some(path) = attr_value(text, key) {
+            if path.starts_with('/') {
+                return Some(path);
+            }
+        }
+    }
+    first_attr(text, &["process", "syscall", "name"])
+}
+
+fn file_excerpt(text: &str) -> String {
+    let mut parts = Vec::new();
+    for (key, short) in [
+        ("duration", "dur"),
+        ("syscall", "op"),
+        ("bytes", "bytes"),
+        ("size-in-bytes", "bytes"),
+        ("description", "what"),
+        ("antipattern", "issue"),
+    ] {
+        if let Some(value) = attr_value(text, key) {
+            parts.push(format!("{short}={value}"));
+        }
+    }
+    if let Some(path) = attr_value(text, "path") {
+        if path.starts_with('/') {
+            parts.push(format!("path={path}"));
+        }
+    }
+    if let Some(fd) = attr_value(text, "fd") {
+        parts.push(format!("fd={fd}"));
+    }
+    if parts.is_empty() {
+        text.to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn network_score(text: &str) -> Option<f64> {
+    let bytes_in = bytes_attr(text, &["bytes-in", "rx-bytes"]).unwrap_or(0.0);
+    let bytes_out = bytes_attr(text, &["bytes-out", "tx-bytes"]).unwrap_or(0.0);
+    let packets = count_attr(text, &["packets-in", "rx-packets"]).unwrap_or(0.0)
+        + count_attr(text, &["packets-out", "tx-packets"]).unwrap_or(0.0);
+    let rtt = duration_ms_attr(
+        text,
+        &["avg-round-trip", "min-round-trip", "avg-rtt", "min-rtt"],
+    )
+    .unwrap_or(0.0);
+    let has_network_metrics = bytes_attr(text, &["bytes-in", "rx-bytes"]).is_some()
+        || bytes_attr(text, &["bytes-out", "tx-bytes"]).is_some()
+        || count_attr(text, &["packets-in", "rx-packets"]).is_some();
+    if !has_network_metrics {
+        None
+    } else if bytes_in + bytes_out + packets + rtt == 0.0 {
+        Some(0.001)
+    } else {
+        Some((bytes_in + bytes_out) / 1024.0 + packets + rtt * 20.0)
+    }
+}
+
+fn energy_score(text: &str) -> Option<f64> {
+    let cpu = duration_ms_attr(text, &["cpu-total", "cpu-time", "duration-on-core"]).unwrap_or(0.0);
+    let disk = sum_bytes_attr(text, &["disk-bytes-read", "disk-bytes-written"]) / 1_048_576.0;
+    let wakeups = count_attr(text, &["idle-wakeups"]).unwrap_or(0.0);
+    if cpu + disk + wakeups == 0.0 {
+        None
+    } else {
+        Some(cpu + disk * 10.0 + wakeups * 5.0)
+    }
+}
+
+fn file_score(text: &str, time_ms: Option<f64>) -> Option<f64> {
+    let duration = duration_ms_attr(text, &["duration", "latency"])
+        .or(time_ms)
+        .unwrap_or(0.0);
+    let bytes = bytes_attr(
+        text,
+        &[
+            "bytes",
+            "size-in-bytes",
+            "disk-bytes-read",
+            "disk-bytes-written",
+        ],
+    )
+    .unwrap_or(0.0);
+    let mut score = duration * 10.0 + bytes / 4096.0;
+    if text.contains("fd-open-backtrace=") && !text.contains("syscall=") {
+        score /= 1000.0;
+    }
+    let lower = text.to_ascii_lowercase();
+    if contains_any(&lower, &["antipattern", "error", "fault", "slow"]) {
+        score += 10_000.0;
+    }
+    if score == 0.0 {
+        None
+    } else {
+        Some(score)
+    }
+}
+
+fn gpu_score(text: &str, time_ms: Option<f64>) -> Option<f64> {
+    let duration = duration_ms_attr(text, &["duration", "gpu-duration", "execution-duration"])
+        .or(time_ms)
+        .unwrap_or(0.0);
+    let memory = bytes_attr(
+        text,
+        &["allocated-size", "size-in-bytes", "current-allocated-size"],
+    )
+    .unwrap_or(0.0)
+        / 1_048_576.0;
+    let mut score = duration * 10.0 + memory;
+    let lower = text.to_ascii_lowercase();
+    if contains_any(&lower, &["error", "spill", "stalled", "wait"]) {
+        score += 5_000.0;
+    }
+    if score == 0.0 {
+        None
+    } else {
+        Some(score)
+    }
+}
+
+fn audio_score(text: &str, time_ms: Option<f64>) -> Option<f64> {
+    let duration = duration_ms_attr(text, &["duration", "latency", "jitter"])
+        .or(time_ms)
+        .unwrap_or(0.0);
+    let mut score = duration * 20.0;
+    let lower = text.to_ascii_lowercase();
+    if contains_any(
+        &lower,
+        &["glitch", "overrun", "underrun", "error", "zero-timestamp"],
+    ) {
+        score += 10_000.0;
+    }
+    if score == 0.0 {
+        None
+    } else {
+        Some(score)
+    }
+}
+
+fn concurrency_score(text: &str, time_ms: Option<f64>) -> Option<f64> {
+    let duration = duration_ms_attr(text, &["duration"])
+        .or(time_ms)
+        .unwrap_or(0.0);
+    let count = count_attr(text, &["count", "event-count", "task-count"]).unwrap_or(0.0);
+    let has_task = attr_value(text, "tasks").is_some() || attr_value(text, "task").is_some();
+    let mut score = duration + count * 100.0;
+    if has_task {
+        score += 500.0;
+    } else if count == 0.0 {
+        score /= 100.0;
+    }
+    let lower = text.to_ascii_lowercase();
+    if contains_any(&lower, &["blocked", "suspended", "cancelled", "contention"]) {
+        score += 2_000.0;
+    }
+    if score == 0.0 {
+        None
+    } else {
+        Some(score)
+    }
+}
+
+fn data_score(text: &str, time_ms: Option<f64>) -> Option<f64> {
+    let duration = duration_ms_attr(text, &["duration"])
+        .or(time_ms)
+        .unwrap_or(0.0);
+    let count = count_attr(text, &["count", "row-count", "fetch-count"]).unwrap_or(0.0);
+    let mut score = duration * 20.0 + count;
+    if text.to_ascii_lowercase().contains("fault") {
+        score += 1_000.0;
+    }
+    if score == 0.0 {
+        None
+    } else {
+        Some(score)
+    }
+}
+
+fn ai_score(text: &str, time_ms: Option<f64>) -> Option<f64> {
+    let duration = duration_ms_attr(text, &["duration", "latency"])
+        .or(time_ms)
+        .unwrap_or(0.0);
+    let tokens = count_attr(text, &["tokens", "token-count"]).unwrap_or(0.0);
+    let mut score = duration * 10.0 + tokens;
+    if text.to_ascii_lowercase().contains("error") {
+        score += 5_000.0;
+    }
+    if score == 0.0 {
+        None
+    } else {
+        Some(score)
+    }
+}
+
+fn power_score(text: &str) -> Option<f64> {
+    count_attr(text, &["power", "energy", "value"])
+}
+
+fn launch_score(text: &str, time_ms: Option<f64>) -> Option<f64> {
+    duration_ms_attr(text, &["duration"]).or(time_ms)
+}
+
+fn network_excerpt(text: &str) -> String {
+    keyed_excerpt(
+        text,
+        &[
+            ("description", "conn"),
+            ("bytes-in", "in"),
+            ("rx-bytes", "in"),
+            ("bytes-out", "out"),
+            ("tx-bytes", "out"),
+            ("packets-in", "pin"),
+            ("rx-packets", "pin"),
+            ("packets-out", "pout"),
+            ("tx-packets", "pout"),
+            ("avg-round-trip", "rtt"),
+            ("avg-rtt", "rtt"),
+            ("error", "err"),
+        ],
+    )
+}
+
+fn energy_excerpt(text: &str) -> String {
+    keyed_excerpt(
+        text,
+        &[
+            ("cpu-total", "cpu"),
+            ("disk-bytes-read", "diskR"),
+            ("disk-bytes-written", "diskW"),
+            ("idle-wakeups", "wake"),
+            ("memory", "mem"),
+        ],
+    )
+}
+
 fn memory_score(text: &str) -> Option<f64> {
-    let live = numeric_attr(
+    let live = bytes_attr(
         text,
         &["persistent-bytes", "resident-size", "dirty-size", "size"],
     )?;
-    let total = numeric_attr(text, &["total-bytes", "virtual-size"]).unwrap_or(0.0);
-    let transient = numeric_attr(text, &["transient-bytes"]).unwrap_or(0.0);
+    let total = bytes_attr(text, &["total-bytes", "virtual-size"]).unwrap_or(0.0);
+    let transient = bytes_attr(text, &["transient-bytes"]).unwrap_or(0.0);
     Some((live * 10.0 + total * 0.01 + transient * 0.001) / (1024.0 * 1024.0))
 }
 
@@ -3671,17 +4438,12 @@ fn round1(value: f64) -> f64 {
     (value * 10.0).round() / 10.0
 }
 
-fn score_for_output(preset: Preset, score: f64) -> f64 {
-    match preset {
-        Preset::Animation
-        | Preset::CpuCounters
-        | Preset::Health
-        | Preset::Memory
-        | Preset::Poi
-        | Preset::ThreadState
-        | Preset::Ui => round1(score),
-        _ => score,
-    }
+fn round2(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+fn score_for_output(_preset: Preset, score: f64) -> f64 {
+    round1(score)
 }
 
 fn symbol_hint(text: &str) -> Option<String> {
@@ -3959,8 +4721,6 @@ fn is_main_thread(thread: Option<&str>, text: &str) -> bool {
     contains_any(
         &joined,
         &[
-            "main thread",
-            "main-thread",
             "com.apple.main-thread",
             "dispatchqueue.main",
             "thread=main",
@@ -4193,6 +4953,17 @@ mod tests {
     }
 
     #[test]
+    fn schema_columns_disambiguate_repeated_engineering_types() {
+        let xml = br#"<trace-query-result><node><schema name="NetworkConnectionStats"><col><mnemonic>packets-in</mnemonic><name>Packets In</name><engineering-type>event-count</engineering-type></col><col><mnemonic>bytes-in</mnemonic><name>Bytes In</name><engineering-type>network-size-in-bytes</engineering-type></col><col><mnemonic>packets-out</mnemonic><name>Packets Out</name><engineering-type>event-count</engineering-type></col><col><mnemonic>bytes-out</mnemonic><name>Bytes Out</name><engineering-type>network-size-in-bytes</engineering-type></col></schema><row><event-count id="1" fmt="7">7</event-count><network-size-in-bytes id="2" fmt="1.5 KiB">1536</network-size-in-bytes><event-count id="3" fmt="4">4</event-count><network-size-in-bytes id="4" fmt="900 Bytes">900</network-size-in-bytes></row></node></trace-query-result>"#;
+        let rows = parse_rows(xml, 10).unwrap();
+        assert!(rows[0].flat_text.contains("packets-in=7"));
+        assert!(rows[0].flat_text.contains("bytes-in=1.5 KiB"));
+        assert!(rows[0].flat_text.contains("packets-out=4"));
+        assert!(rows[0].flat_text.contains("bytes-out=900 Bytes"));
+        assert_eq!(bytes_attr(&rows[0].flat_text, &["bytes-in"]), Some(1536.0));
+    }
+
+    #[test]
     fn extracts_symbol_hint() {
         let symbol = symbol_hint("symbol=ExampleDataStore.searchWithFTS 68.1%").unwrap();
         assert_eq!(symbol, "ExampleDataStore.searchWithFTS");
@@ -4344,6 +5115,16 @@ mod tests {
             &row,
             "ExampleEmbeddingPipeline.embeddingCache"
         ));
+    }
+
+    #[test]
+    fn extracts_exact_row_xml_from_cached_table() {
+        let xml = "<root><row><a>1</a></row><row><a>2</a></row><row a=\"3\"/></root>";
+        assert_eq!(
+            extract_xml_row(xml, 2).as_deref(),
+            Some("<row><a>2</a></row>")
+        );
+        assert_eq!(extract_xml_row(xml, 3).as_deref(), Some("<row a=\"3\"/>"));
     }
 
     #[test]

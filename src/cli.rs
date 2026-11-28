@@ -60,7 +60,7 @@ pub enum Commands {
         format: OutputFormat,
 
         /// Safety cap for row extraction per table. Raw table XML is still stored.
-        #[arg(long, default_value_t = 200_000)]
+        #[arg(long, default_value_t = 10_000)]
         limit_rows_per_table: usize,
     },
 
@@ -280,6 +280,15 @@ pub enum Preset {
     #[value(alias = "uikit")]
     Ui,
     Oslog,
+    File,
+    Network,
+    Gpu,
+    Audio,
+    Power,
+    Launch,
+    Concurrency,
+    Data,
+    Ai,
 }
 
 impl Preset {
@@ -298,6 +307,15 @@ impl Preset {
             Preset::ThreadState => "thread-state",
             Preset::Ui => "ui",
             Preset::Oslog => "oslog",
+            Preset::File => "file",
+            Preset::Network => "network",
+            Preset::Gpu => "gpu",
+            Preset::Audio => "audio",
+            Preset::Power => "power",
+            Preset::Launch => "launch",
+            Preset::Concurrency => "concurrency",
+            Preset::Data => "data",
+            Preset::Ai => "ai",
         }
     }
 
@@ -422,18 +440,76 @@ impl Preset {
                 "uikit",
                 "appkit",
                 "layout",
-                "render",
-                "display",
-                "draw",
-                "runloop",
-                "run-loop",
-                "main-thread",
-                "main thread",
                 "hitch",
                 "hitches",
                 "animation",
             ],
             Preset::Oslog => &["os-log", "signpost", "points-of-interest", "logging"],
+            Preset::File => &[
+                "file",
+                "filesystem",
+                "fssyscall",
+                "detectedfsantipatterns",
+                "rawvirtualfilesystemcalls",
+                "vnode",
+                "diskio",
+                "disk-io",
+                "filedescriptor",
+                "file-descriptor",
+            ],
+            Preset::Network => &["network", "socket", "tcp", "udp", "urlsession", "transport"],
+            Preset::Gpu => &[
+                "gpu",
+                "metal",
+                "shader",
+                "graphics",
+                "ane-",
+                "mps-",
+                "encoder",
+                "command-buffer",
+            ],
+            Preset::Audio => &["audio", "hal-io", "avaudio", "coreaudio"],
+            Preset::Power => &["power", "battery", "watt", "voltage", "current"],
+            Preset::Launch => &[
+                "app-launch",
+                "launch-time",
+                "dyld-activity",
+                "initialization",
+            ],
+            Preset::Concurrency => &[
+                "swifttask",
+                "swiftactor",
+                "swiftconcurrecy",
+                "swiftconcurrency",
+                "gcd-perf",
+                "dispatch",
+            ],
+            Preset::Data => &[
+                "core-data",
+                "coredata",
+                "data-persistence",
+                "sqlite",
+                "fetch",
+                "fault",
+                "save",
+            ],
+            Preset::Ai => &[
+                "foundation-model",
+                "foundationmodels",
+                "modelloadingtable",
+                "modelinferencetable",
+                "fmeventtable",
+                "instructionstable",
+                "tooltable",
+                "inference",
+                "core-ai",
+                "coreai",
+                "ane-",
+                "mps-",
+                "llm",
+                "sessiontable",
+                "requesttable",
+            ],
         }
     }
 
@@ -451,6 +527,15 @@ impl Preset {
             Preset::Hangs,
             Preset::Health,
             Preset::Oslog,
+            Preset::File,
+            Preset::Network,
+            Preset::Gpu,
+            Preset::Audio,
+            Preset::Power,
+            Preset::Launch,
+            Preset::Concurrency,
+            Preset::Data,
+            Preset::Ai,
         ]
     }
 }

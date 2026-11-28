@@ -32,6 +32,7 @@ pub struct SchemaRef {
 pub struct Toc {
     pub runs: Vec<RunRef>,
     pub schemas: Vec<SchemaRef>,
+    pub template_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -62,9 +63,20 @@ pub fn parse_toc(xml: &[u8]) -> Result<Toc> {
     let mut track_index = 0usize;
     let mut table_stack: Vec<TableContext> = Vec::new();
     let mut track_stack: Vec<TrackContext> = Vec::new();
+    let mut in_template_name = false;
+    let mut template_name = String::new();
 
     loop {
         match reader.read_event_into(&mut buf)? {
+            Event::Start(e) if e.name().as_ref() == b"template-name" => {
+                in_template_name = true;
+            }
+            Event::End(e) if e.name().as_ref() == b"template-name" => {
+                in_template_name = false;
+            }
+            Event::Text(e) if in_template_name => {
+                template_name.push_str(String::from_utf8_lossy(e.as_ref()).trim());
+            }
             Event::Start(e) if e.name().as_ref() == b"run" => {
                 table_index = 0;
                 track_index = 0;
@@ -212,7 +224,11 @@ pub fn parse_toc(xml: &[u8]) -> Result<Toc> {
         a.run == b.run && a.table_index == b.table_index && a.schema_name == b.schema_name
     });
 
-    Ok(Toc { runs, schemas })
+    Ok(Toc {
+        runs,
+        schemas,
+        template_name: (!template_name.is_empty()).then_some(template_name),
+    })
 }
 
 pub fn xpath_for(run: &str, table_index: usize, schema: Option<&str>) -> String {

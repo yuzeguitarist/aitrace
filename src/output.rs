@@ -97,28 +97,93 @@ fn compact_schema_table(value: Value) -> Value {
     let Value::Sequence(rows) = value else {
         return value;
     };
-    let mut table = String::from("r|i|s|n");
-    for row in rows {
-        let Value::Mapping(row) = row else {
-            return Value::Sequence(Vec::new());
-        };
-        let mut fields = Vec::new();
-        for key in ["r", "i", "s", "n"] {
-            let value = row
-                .get(Value::String(key.to_string()))
+    if rows.iter().any(|row| !row.is_mapping()) {
+        return Value::Sequence(rows);
+    }
+
+    #[derive(Eq, PartialEq)]
+    struct SchemaRowKey {
+        run: String,
+        schema: String,
+        name: String,
+    }
+
+    let mut include_name = false;
+    let mut groups: Vec<(SchemaRowKey, Vec<usize>)> = Vec::new();
+    for row in &rows {
+        let row = row.as_mapping().expect("validated schema row");
+        let get = |key: &str| {
+            row.get(Value::String(key.to_string()))
                 .map(yaml_scalar_text)
-                .unwrap_or_default();
-            fields.push(
-                value
-                    .replace('|', "\\|")
-                    .replace('\t', " ")
-                    .replace('\n', "\\n"),
-            );
+                .unwrap_or_default()
+        };
+        let key = SchemaRowKey {
+            run: get("r"),
+            schema: get("s"),
+            name: get("n"),
+        };
+        if !key.name.is_empty() {
+            include_name = true;
+        }
+        let index = get("i").parse::<usize>().unwrap_or(usize::MAX);
+        if let Some((_, indices)) = groups.iter_mut().find(|(group, _)| *group == key) {
+            indices.push(index);
+        } else {
+            groups.push((key, vec![index]));
+        }
+    }
+
+    let mut table = if include_name {
+        String::from("r|i|s|n")
+    } else {
+        String::from("r|i|s")
+    };
+    for (key, indices) in groups {
+        let mut fields = vec![
+            escape_schema_table_field(&key.run),
+            compress_index_list(&indices),
+            escape_schema_table_field(&key.schema),
+        ];
+        if include_name {
+            fields.push(escape_schema_table_field(&key.name));
         }
         table.push('\n');
         table.push_str(&fields.join("|"));
     }
     Value::String(table)
+}
+
+fn escape_schema_table_field(value: &str) -> String {
+    value
+        .replace('|', "\\|")
+        .replace('\t', " ")
+        .replace('\n', "\\n")
+}
+
+fn compress_index_list(indices: &[usize]) -> String {
+    let mut indices = indices.to_vec();
+    indices.sort_unstable();
+    indices.dedup();
+    let mut out = String::new();
+    let mut pos = 0;
+    while pos < indices.len() {
+        let start = indices[pos];
+        let mut end = start;
+        while pos + 1 < indices.len() && indices[pos + 1] == end.saturating_add(1) {
+            pos += 1;
+            end = indices[pos];
+        }
+        if !out.is_empty() {
+            out.push(',');
+        }
+        if end > start {
+            out.push_str(&format!("{start}-{end}"));
+        } else {
+            out.push_str(&start.to_string());
+        }
+        pos += 1;
+    }
+    out
 }
 
 fn yaml_scalar_text(value: &Value) -> String {
@@ -210,6 +275,7 @@ fn compact_key(key: &str) -> &str {
         "cache_dir" => "cd",
         "db_path" => "db",
         "trace" => "t",
+        "template" => "tp",
         "runs" => "r",
         "schemas" => "sch",
         "available_views" => "av",
@@ -342,7 +408,8 @@ next:
         .unwrap();
         let compact = serde_yaml::to_string(&compact_value(value)).unwrap();
         assert!(compact.contains("sch: |-"));
-        assert!(compact.contains("r|i|s|n"));
+        assert!(compact.contains("r|i|s"));
+        assert!(compact.contains("1|14|time-profile"));
         assert!(compact.contains("- aitrace drill $TRACE c:1:14:6"));
     }
 

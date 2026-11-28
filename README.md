@@ -6,6 +6,8 @@
 .trace -> local compressed evidence cache -> compact diagnosis -> drill/raw only for proof
 ```
 
+The parser is schema-column aware: it uses each exported table's column mnemonics rather than raw XML engineering types, so repeated types such as bytes in/out, packet directions, actor/task fields, and file arguments remain distinct. Domain views cover CPU, memory, animation/SwiftUI, diagnostics/thread state, file, network, GPU/Metal/Core AI, audio, power, launch, Swift Concurrency, Core Data, logging, energy, hangs, and points of interest; unknown future schemas still fall back to deterministic generic rows.
+
 ## Requirements
 
 - macOS
@@ -63,7 +65,7 @@ When analyzing Apple Instruments `.trace` bundles:
 2. If the machine setup is unknown, run `aitrace doctor`.
 3. If the trace contents are unknown, run `aitrace inspect TRACE.trace` and copy one `rn` command.
 4. For CPU/performance analysis, run `aitrace diagnose TRACE.trace --target APP --repo .` first.
-5. Copy commands from `nx` exactly after expanding placeholders: `$TRACE` is top-level `t`; `$EV` is the sibling `ev` in the same finding.
+5. Copy commands from `nx` exactly after expanding `$TRACE` to top-level `t`; evidence IDs in those commands are already concrete.
 6. Evidence IDs such as `c:1:14:6` are opaque copyable tokens. Do not parse or invent them.
 7. Use `drill` for aggregated hotspot context. Use `raw` only when exact row/XML evidence is necessary.
 ```
@@ -75,6 +77,7 @@ Compact AI output is the default. It is YAML-compatible but uses short keys, com
 Important keys are intentionally easy to infer:
 
 - `t`: trace path
+- `tp`: Instruments template name when known
 - `k`: output kind
 - `ev`: evidence ID
 - `nx`: next command
@@ -84,11 +87,10 @@ Important keys are intentionally easy to infer:
 Placeholders:
 
 - `$TRACE` expands to top-level `t`
-- `$EV` expands to sibling `ev` in the same finding
 
 Evidence IDs are positional and preset-coded: `c:1:14:6` means CPU preset, run 1, table 14, row 6. Treat them as opaque. Legacy IDs such as `ev:cpu:run1:table14:row6` remain accepted as input.
 
-Inspect schema tables use a pipe-separated compact table with header `r|i|s|n` (run, table index, schema, display name). Empty display names are empty fields.
+Inspect schema tables use a pipe-separated compact table. The header is `r|i|s` (run, table indexes, schema) or `r|i|s|n` when display names exist. Repeated table indexes are compressed as comma lists/ranges such as `14,16-18`; no information is lost because every original index remains visible.
 
 ## Cache
 
@@ -115,6 +117,14 @@ Generate local Instruments fixtures on macOS:
 ```
 
 This compiles `fixtures/PerfProbe.swift` and records a real Time Profiler trace with `xctrace`. Set `AITRACE_FIXTURE_SYSTEM=1` to also record a large optional System Trace fixture. Generated `.trace` bundles and binaries are intentionally not committed.
+
+For a broader local compatibility matrix:
+
+```bash
+python3 scripts/record-template-matrix.py
+```
+
+This attempts every macOS-visible Instruments template, saves local traces/logs/inspect output under the ignored `fixtures/template-matrix/` directory, and writes `report.json`. Some templates are expectedly unsupported in a macOS VM (for example Power Profiler, Processor Trace, RealityKit, and hardware CPU counters); `aitrace` surfaces their embedded run-issue messages instead of failing silently.
 
 ## Release
 

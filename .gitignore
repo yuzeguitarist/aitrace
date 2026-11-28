@@ -44,3 +44,6 @@ Thumbs.db
 
 # Generated local Instruments fixtures
 fixtures/PerfProbe
+
+# Generated template matrix recordings and reports
+fixtures/template-matrix/

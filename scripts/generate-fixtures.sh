@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 echo "compiling PerfProbe"
-swiftc -O -o fixtures/PerfProbe fixtures/PerfProbe.swift
+swiftc -O -swift-version 5 -o fixtures/PerfProbe fixtures/PerfProbe.swift
 
 echo "recording Time Profiler fixture"
 rm -rf fixtures/cpu.trace

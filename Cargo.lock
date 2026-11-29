@@ -30,6 +30,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "memchr",
  "quick-xml",
  "regex",
  "rusqlite",

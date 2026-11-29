@@ -357,6 +357,7 @@ fn findings_for_preset(
     excerpt_budget: usize,
 ) -> Result<Vec<Finding>> {
     let findings = if preset == Preset::Cpu {
+        let tl = std::time::Instant::now();
         let rows = cache::load_rows_for_preset(
             conn,
             preset,
@@ -366,7 +367,11 @@ fn findings_for_preset(
             hide_system,
             250_000,
         )?;
-        cpu_findings_from_rows(trace, rows, limit, excerpt_budget)
+        prof_elapsed("load_rows_cpu", tl);
+        let ta = std::time::Instant::now();
+        let r = cpu_findings_from_rows(trace, rows, limit, excerpt_budget);
+        prof_elapsed("cpu_aggregate", ta);
+        r
     } else if preset == Preset::ThreadState {
         let rows = cache::load_rows_for_preset(
             conn,
@@ -616,7 +621,7 @@ pub fn diagnose(
         unfiltered_rows
     };
     let indexed_rows = cache::row_count_scoped(&conn, Some(Preset::Cpu), resolved_run.as_deref())?;
-    let aggs = cpu_aggs_from_rows(rows.iter());
+    let aggs = cpu_aggs_from_rows(&rows);
     let top_aggs = aggs.iter().take(limit.max(1)).collect::<Vec<_>>();
     let main_aggs = aggs
         .iter()
@@ -1286,9 +1291,7 @@ fn export_xml_capped(xml: &[u8]) -> bool {
 }
 
 fn count_row_tags(xml: &[u8]) -> usize {
-    xml.windows(b"<row".len())
-        .filter(|window| *window == b"<row")
-        .count()
+    memchr::memmem::find_iter(xml, b"<row").count()
 }
 
 fn row_limit_for_schema(schema: &SchemaRef, configured: usize) -> usize {
@@ -2122,7 +2125,7 @@ fn detect_template_name(trace: &Path) -> Option<String> {
 }
 
 fn contains_bytes(bytes: &[u8], needle: &[u8]) -> bool {
-    bytes.windows(needle.len()).any(|window| window == needle)
+    memchr::memmem::find(bytes, needle).is_some()
 }
 
 #[derive(Debug, Clone)]
@@ -2573,7 +2576,7 @@ fn cpu_findings_from_rows(
     limit: usize,
     excerpt_budget: usize,
 ) -> Vec<Finding> {
-    cpu_aggs_from_rows(rows.iter())
+    cpu_aggs_from_rows(&rows)
         .into_iter()
         .take(limit)
         .enumerate()
@@ -4116,8 +4119,59 @@ fn thread_state_findings_from_rows(
         .collect()
 }
 
-fn cpu_aggs_from_rows<'a>(rows: impl Iterator<Item = &'a IndexedRow>) -> Vec<CpuAgg> {
+fn cpu_aggs_from_rows(rows: &[IndexedRow]) -> Vec<CpuAgg> {
+    let threads = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 8);
+    let mut partials = Vec::new();
+    if rows.len() < 2_000 || threads <= 1 {
+        partials.push(cpu_aggs_partial(rows));
+    } else {
+        let chunk_len = rows.len().div_ceil(threads);
+        thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in rows.chunks(chunk_len) {
+                handles.push(scope.spawn(move || cpu_aggs_partial(chunk)));
+            }
+            for handle in handles {
+                if let Ok(part) = handle.join() {
+                    partials.push(part);
+                }
+            }
+        });
+    }
+
     let mut agg = HashMap::<String, CpuAgg>::new();
+    for partial in partials {
+        for (key, value) in partial {
+            match agg.entry(key) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let existing = entry.get_mut();
+                    existing.total_weight += value.total_weight;
+                    existing.sample_count += value.sample_count;
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(value);
+                }
+            }
+        }
+    }
+
+    let mut rows = agg.into_values().collect::<Vec<_>>();
+    rows.sort_by(|a, b| {
+        b.total_weight
+            .total_cmp(&a.total_weight)
+            .then(b.sample_count.cmp(&a.sample_count))
+            .then(a.symbol.cmp(&b.symbol))
+    });
+
+    rows
+}
+
+fn cpu_aggs_partial(rows: &[IndexedRow]) -> HashMap<String, CpuAgg> {
+    let mut agg = HashMap::<String, CpuAgg>::new();
+    let mut key = String::with_capacity(128);
 
     for row in rows {
         let (weight, unit) = row_cpu_weight(row);
@@ -4128,33 +4182,34 @@ fn cpu_aggs_from_rows<'a>(rows: impl Iterator<Item = &'a IndexedRow>) -> Vec<Cpu
         if symbols.is_empty() {
             continue;
         }
-        let thread = row.thread_hint.clone();
+        let thread = row.thread_hint.as_deref().unwrap_or("");
         for symbol in symbols {
-            let key = format!("{}|{}", symbol, thread.as_deref().unwrap_or(""));
-            let entry = agg.entry(key).or_insert_with(|| CpuAgg {
-                symbol,
-                module: row.module_hint.clone(),
-                thread: thread.clone(),
-                total_weight: 0.0,
-                unit,
-                sample_count: 0,
-                first_evidence: row.evidence_id.clone(),
-                first_schema: row.schema_name.clone(),
-                first_excerpt: row.flat_text.clone(),
-            });
-            entry.total_weight += weight;
-            entry.sample_count += 1;
+            key.clear();
+            key.push_str(&symbol);
+            key.push('|');
+            key.push_str(thread);
+            if let Some(entry) = agg.get_mut(key.as_str()) {
+                entry.total_weight += weight;
+                entry.sample_count += 1;
+                continue;
+            }
+            agg.insert(
+                key.clone(),
+                CpuAgg {
+                    symbol,
+                    module: row.module_hint.clone(),
+                    thread: row.thread_hint.clone(),
+                    total_weight: weight,
+                    unit,
+                    sample_count: 1,
+                    first_evidence: row.evidence_id.clone(),
+                    first_schema: row.schema_name.clone(),
+                    first_excerpt: row.flat_text.clone(),
+                },
+            );
         }
     }
-
-    let mut rows = agg.into_values().collect::<Vec<_>>();
-    rows.sort_by(|a, b| {
-        b.total_weight
-            .total_cmp(&a.total_weight)
-            .then(b.sample_count.cmp(&a.sample_count))
-    });
-
-    rows
+    agg
 }
 
 fn is_low_signal_symbol(symbol: &str) -> bool {
@@ -4283,26 +4338,29 @@ fn cpu_symbols_for_row(row: &IndexedRow) -> Vec<String> {
 
 fn next_non_frame_attr_offset(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
-    let mut idx = 1usize;
-    while idx + 3 < bytes.len() {
-        if bytes[idx].is_ascii_whitespace() {
-            let mut key_end = idx + 1;
-            while key_end < bytes.len()
-                && (bytes[key_end].is_ascii_alphanumeric()
-                    || bytes[key_end] == b'-'
-                    || bytes[key_end] == b'_')
-            {
-                key_end += 1;
-            }
-            if key_end > idx + 1
-                && key_end < bytes.len()
-                && bytes[key_end] == b'='
-                && &bytes[idx + 1..key_end] != b"frame"
-            {
-                return Some(idx);
-            }
+    let mut scan = 1usize;
+    while scan + 3 < bytes.len() {
+        let off = memchr::memchr3(b' ', b'\t', b'\n', &bytes[scan..])?;
+        let idx = scan + off;
+        if idx + 3 >= bytes.len() {
+            return None;
         }
-        idx += 1;
+        let mut key_end = idx + 1;
+        while key_end < bytes.len()
+            && (bytes[key_end].is_ascii_alphanumeric()
+                || bytes[key_end] == b'-'
+                || bytes[key_end] == b'_')
+        {
+            key_end += 1;
+        }
+        if key_end > idx + 1
+            && key_end < bytes.len()
+            && bytes[key_end] == b'='
+            && &bytes[idx + 1..key_end] != b"frame"
+        {
+            return Some(idx);
+        }
+        scan = idx + 1;
     }
     None
 }
@@ -5823,7 +5881,7 @@ fn module_hint_for_preset(preset: Preset, text: &str) -> Option<String> {
 
 fn attr_value(text: &str, key: &str) -> Option<String> {
     let needle = format!("{key}=");
-    let pos = text.find(&needle)?;
+    let pos = memchr::memmem::find(text.as_bytes(), needle.as_bytes())?;
     let after = &text[pos + needle.len()..];
     let end = next_attr_offset(after).unwrap_or(after.len());
     let value = clean_token(&html_unescape(&after[..end]));

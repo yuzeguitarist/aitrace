@@ -985,7 +985,6 @@ pub fn raw(
     output::print(format, &output)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn prof_enabled() -> bool {
     std::env::var_os("AITRACE_PROFILE").is_some()
 }
@@ -996,6 +995,7 @@ fn prof_elapsed(label: &str, start: std::time::Instant) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_index(
     trace: &Path,
     conn: &Connection,

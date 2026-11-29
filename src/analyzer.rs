@@ -3589,12 +3589,17 @@ fn event_descriptor(preset: Preset, row: &IndexedRow) -> Option<EventDescriptor>
                 .or_else(|| attr_value(&row.flat_text, "message"))
                 .unwrap_or_else(|| row.schema_name.clone());
             let process = process_hint(&row.flat_text);
+            let label = log_message_label(&fmt);
             Some(EventDescriptor {
                 key: format!(
                     "{ty}|{sub}|{cat}|{fmt}|{}",
                     process.as_deref().unwrap_or("")
                 ),
-                title: format!("{sub}/{cat} {ty}"),
+                title: if label.is_empty() {
+                    format!("{sub}/{cat} {ty}")
+                } else {
+                    label
+                },
                 detail: process
                     .map(|process| format!("proc={}", output::truncate_chars(&process, 48)))
                     .unwrap_or_default(),
@@ -3603,6 +3608,42 @@ fn event_descriptor(preset: Preset, row: &IndexedRow) -> Option<EventDescriptor>
         }
         _ => None,
     }
+}
+
+fn log_message_label(format: &str) -> String {
+    let mut label = format.to_string();
+    for placeholder in [
+        "%{darwin.errno}d",
+        "%{public}s",
+        "%{private}s",
+        "%{bool}d",
+        "%llu",
+        "%lld",
+        "%lu",
+        "%ld",
+        "%u",
+        "%d",
+        "%p",
+        "%@",
+        "%s",
+    ] {
+        label = label.replace(placeholder, " ");
+    }
+    label
+        .split_whitespace()
+        .filter(|token| {
+            token.chars().any(|ch| ch.is_ascii_alphabetic())
+                && !matches!(*token, "[C]" | "[C" | "]" | "[]" | "()")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(" :", ":")
+        .replace(" ,", ",")
+        .replace("( ", "(")
+        .replace(" )", ")")
+        .trim()
+        .trim_end_matches(&['(', ':', ','][..])
+        .to_string()
 }
 
 fn app_frame_caller(row: &IndexedRow) -> Option<String> {

@@ -6693,6 +6693,12 @@ fn row_matches_target_process(text: &str, target: &str) -> bool {
     {
         return true;
     }
+    if !target_lc.is_empty()
+        && target_lc.chars().all(|c| c.is_ascii_digit())
+        && text_lc.contains(&format!("({target_lc})"))
+    {
+        return true;
+    }
     if text_lc.contains("process=") || text_lc.contains(", pid:") {
         return false;
     }
@@ -7214,6 +7220,37 @@ fn should_skip_path(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncation_meta_cleared_per_preset_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = cache::open_db(&dir.path().join("t.db")).unwrap();
+        cache::set_meta(&conn, "truncated:cpu:1:0", "true").unwrap();
+        cache::set_meta(&conn, "truncated:gpu:1:2", "true").unwrap();
+        cache::set_meta(&conn, "truncated:network:1:5", "true").unwrap();
+        cache::clear_truncation_meta_for_presets(&conn, &["gpu"]).unwrap();
+        let remaining = cache::meta_entries_with_prefix(&conn, "truncated:").unwrap();
+        let keys = remaining.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>();
+        assert!(keys.contains(&"truncated:cpu:1:0"));
+        assert!(keys.contains(&"truncated:network:1:5"));
+        assert!(!keys.contains(&"truncated:gpu:1:2"));
+    }
+
+    #[test]
+    fn event_target_filter_matches_process() {
+        assert!(row_matches_target_process(
+            "process=PerfProbe (48240) task-uuid=abc",
+            "PerfProbe"
+        ));
+        assert!(row_matches_target_process(
+            "process=PerfProbe (48240)",
+            "48240"
+        ));
+        assert!(!row_matches_target_process(
+            "process=OtherApp (1)",
+            "PerfProbe"
+        ));
+    }
 
     #[test]
     fn parses_rows_and_scores() {

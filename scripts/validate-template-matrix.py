@@ -13,7 +13,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 MATRIX = ROOT / "fixtures" / "template-matrix"
-AITRACE = ROOT / "target" / "debug" / "aitrace"
+AITRACE = ROOT / "target" / "release" / "aitrace"
 CACHE = MATRIX / "cache"
 
 
@@ -45,7 +45,7 @@ def run(cmd: list[str], timeout: int, env: dict[str, str]) -> dict:
 
 
 def recommended_summary(inspect_out: str) -> str | None:
-    match = re.search(r"aitrace summary \$TRACE(?: --preset ([a-z-]+))?", inspect_out)
+    match = re.search(r"aitrace summary \"?\$TRACE\"?(?: --preset ([a-z-]+))?", inspect_out)
     if not match:
         return None
     return match.group(1) or "auto"

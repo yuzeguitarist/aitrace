@@ -1233,7 +1233,7 @@ fn export_jobs() -> usize {
         .filter(|jobs| *jobs > 0)
         .unwrap_or_else(|| {
             thread::available_parallelism()
-                .map(|n| n.get().clamp(1, 4))
+                .map(|n| n.get().clamp(1, 8))
                 .unwrap_or(2)
         })
 }
@@ -2979,8 +2979,30 @@ fn event_findings_from_rows(
     limit: usize,
     excerpt_budget: usize,
 ) -> Vec<Finding> {
-    sorted_event_aggs(preset, event_aggs_from_rows(preset, rows))
-        .into_iter()
+    let mut aggs = sorted_event_aggs(preset, event_aggs_from_rows(preset, rows));
+    if preset == Preset::Gpu
+        && aggs
+            .iter()
+            .any(|agg| agg.first_schema.starts_with("metal-perf-overview-"))
+    {
+        let has_impact = aggs.iter().any(|agg| {
+            agg.first_schema.starts_with("metal-perf-overview-")
+                && (agg.total_ms.abs() > f64::EPSILON
+                    || agg.max_ms.abs() > f64::EPSILON
+                    || agg.bytes.abs() > f64::EPSILON
+                    || agg.error_count > 0)
+        });
+        if has_impact {
+            aggs.retain(|agg| {
+                !agg.first_schema.starts_with("metal-perf-overview-")
+                    || agg.total_ms.abs() > f64::EPSILON
+                    || agg.max_ms.abs() > f64::EPSILON
+                    || agg.bytes.abs() > f64::EPSILON
+                    || agg.error_count > 0
+            });
+        }
+    }
+    aggs.into_iter()
         .take(limit)
         .enumerate()
         .map(|(index, agg)| event_agg_finding(preset, index, &agg, excerpt_budget))
@@ -3142,10 +3164,16 @@ fn event_descriptor(preset: Preset, row: &IndexedRow) -> Option<EventDescriptor>
             let fmt = attr_value(&row.flat_text, "format-string")
                 .or_else(|| attr_value(&row.flat_text, "message"))
                 .unwrap_or_else(|| row.schema_name.clone());
+            let process = process_hint(&row.flat_text);
             Some(EventDescriptor {
-                key: format!("{ty}|{sub}|{cat}|{fmt}"),
+                key: format!(
+                    "{ty}|{sub}|{cat}|{fmt}|{}",
+                    process.as_deref().unwrap_or("")
+                ),
                 title: format!("{sub}/{cat} {ty}"),
-                detail: String::new(),
+                detail: process
+                    .map(|process| format!("proc={}", output::truncate_chars(&process, 48)))
+                    .unwrap_or_default(),
                 module: Some(sub),
             })
         }
@@ -3333,6 +3361,18 @@ fn event_severity(preset: Preset, agg: &EventAgg) -> &'static str {
             } else {
                 "low"
             };
+        }
+        return "low";
+    }
+    if preset == Preset::File {
+        if agg.max_ms >= 100.0 || agg.total_ms >= 500.0 {
+            return "high";
+        }
+        if agg.max_ms >= 10.0
+            || agg.total_ms >= 20.0
+            || (agg.error_count >= 50 && agg.total_ms >= 5.0)
+        {
+            return "medium";
         }
         return "low";
     }

@@ -1525,6 +1525,20 @@ fn matching_schemas(schemas: &[SchemaRef], preset: Preset) -> Vec<&SchemaRef> {
         });
     }
     if preset == Preset::Gpu {
+        let overview_core = domain_primary
+            .iter()
+            .filter(|schema| {
+                matches!(
+                    schema.schema_name.to_ascii_lowercase().as_str(),
+                    "metal-perf-overview-layer-duration-metric"
+                        | "metal-perf-overview-layer-count-metric"
+                )
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        if !overview_core.is_empty() {
+            return overview_core;
+        }
         let has_driver_intervals = domain_primary.iter().any(|schema| {
             schema
                 .schema_name

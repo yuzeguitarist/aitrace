@@ -92,8 +92,8 @@ def main() -> None:
                 "rc": summary["rc"],
                 "seconds": summary["seconds"],
                 "bytes": len(summary["stdout"]),
-                "indexed_rows": int(re.search(r"ir: (\d+)", summary["stdout"]).group(1)) if re.search(r"ir: (\d+)", summary["stdout"]) else None,
-                "findings": int(re.search(r"sf: (\d+)", summary["stdout"]).group(1)) if re.search(r"sf: (\d+)", summary["stdout"]) else None,
+                "indexed_rows": int(re.search(r"rows=(\d+)", summary["stdout"]).group(1)) if re.search(r"rows=(\d+)", summary["stdout"]) else None,
+                "findings": int(re.search(r"shown=(\d+)", summary["stdout"]).group(1)) if re.search(r"shown=(\d+)", summary["stdout"]) else None,
             }
             evidence = re.search(r"\b([a-z]+:\d+:\d+:\d+)\b", summary["stdout"])
             if evidence:
@@ -109,7 +109,7 @@ def main() -> None:
                     env,
                 )
                 item["drill"] = {"rc": drill["rc"], "seconds": drill["seconds"], "bytes": len(drill["stdout"])}
-                item["raw"] = {"rc": raw["rc"], "seconds": raw["seconds"], "bytes": len(raw["stdout"]), "kind": re.search(r"rk: (\w+)", raw["stdout"]).group(1) if re.search(r"rk: (\w+)", raw["stdout"]) else None}
+                item["raw"] = {"rc": raw["rc"], "seconds": raw["seconds"], "bytes": len(raw["stdout"]), "kind": re.search(r"raw_kind: (\w+)", raw["stdout"]).group(1) if re.search(r"raw_kind: (\w+)", raw["stdout"]) else None}
         report.append(item)
         (MATRIX / "validation-report.json").write_text(json.dumps(report, indent=2))
         print(f"{trace.stem}: {item.get('summary', {}).get('rc')} rows={item.get('summary', {}).get('indexed_rows')} findings={item.get('summary', {}).get('findings')}", flush=True)

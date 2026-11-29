@@ -74,6 +74,11 @@ fn compact_value_inner(value: Value, trace: Option<&str>) -> Value {
                     compact_finding_table(value, trace)
                 } else if key_name.as_deref() == Some("coverage") {
                     compact_coverage(value)
+                } else if matches!(
+                    key_name.as_deref(),
+                    Some("nearby_evidence") | Some("nearby")
+                ) {
+                    compact_row_excerpt_table(value)
                 } else {
                     compact_value_inner(value, trace)
                 };
@@ -196,6 +201,38 @@ fn compress_index_list(indices: &[usize]) -> String {
         pos += 1;
     }
     out
+}
+
+fn compact_row_excerpt_table(value: Value) -> Value {
+    let Value::Sequence(rows) = value else {
+        return value;
+    };
+    if rows.is_empty() || rows.iter().any(|row| !row.is_mapping()) {
+        return Value::Sequence(rows);
+    }
+    let mut table = String::from("evidence|row|score|detail");
+    for row in rows {
+        let row = row.as_mapping().expect("validated row excerpt");
+        let get = |key: &str| {
+            row.get(Value::String(key.to_string()))
+                .map(yaml_scalar_text)
+                .unwrap_or_default()
+        };
+        table.push('\n');
+        table.push_str(
+            &[
+                get("evidence"),
+                get("row_index"),
+                get("score"),
+                get("excerpt"),
+            ]
+            .into_iter()
+            .map(|value| escape_schema_table_field(&value))
+            .collect::<Vec<_>>()
+            .join("|"),
+        );
+    }
+    Value::String(table)
 }
 
 fn compact_coverage(value: Value) -> Value {
@@ -663,6 +700,29 @@ next:
         assert!(compact.contains("run|tables|schema"));
         assert!(compact.contains("1|14|time-profile"));
         assert!(compact.contains("- aitrace drill $TRACE c:1:14:6"));
+    }
+
+    #[test]
+    fn compact_output_compacts_nearby_rows_as_pipe_table() {
+        let value = serde_yaml::from_str::<Value>(
+            r#"
+nearby_evidence:
+- evidence: m:1:2:1
+  row_index: 1
+  score: 0.0
+  excerpt: size=48 responsible-frame=IOGPULogLeak
+- evidence: m:1:2:2
+  row_index: 2
+  score: 1.0
+  excerpt: size=80 responsible-frame=IOGPULogLeak
+"#,
+        )
+        .unwrap();
+        let compact = serde_yaml::to_string(&compact_value(value)).unwrap();
+        assert!(compact.contains("nearby: |-"));
+        assert!(compact.contains("evidence|row|score|detail"));
+        assert!(compact.contains("m:1:2:1|1|0.0|size=48"));
+        assert!(!compact.contains("row_index:"));
     }
 
     #[test]

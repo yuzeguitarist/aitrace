@@ -11,7 +11,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-pub const PARSER_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-perf42");
+pub const PARSER_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-perf43");
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CacheInfo {
@@ -245,6 +245,25 @@ pub fn get_meta(conn: &Connection, key: &str) -> Result<Option<String>> {
             |row| row.get(0),
         )
         .optional()?)
+}
+
+pub fn meta_entries_with_prefix(conn: &Connection, prefix: &str) -> Result<Vec<(String, String)>> {
+    let mut stmt =
+        conn.prepare("SELECT key, value FROM trace_meta WHERE key LIKE ?1 ESCAPE '\\'")?;
+    let escaped = prefix
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let rows = stmt.query_map(params![format!("{escaped}%")], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
+pub fn clear_truncation_meta(conn: &Connection) -> Result<()> {
+    conn.execute("DELETE FROM trace_meta WHERE key LIKE 'truncated:%'", [])?;
+    Ok(())
 }
 
 pub fn clear_index(conn: &Connection) -> Result<()> {

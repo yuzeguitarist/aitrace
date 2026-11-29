@@ -193,7 +193,7 @@ struct IndexTask {
     schema: SchemaRef,
 }
 
-type ExportedRows = (Vec<u8>, Vec<ParsedRow>);
+type ExportedRows = (Vec<u8>, Vec<ParsedRow>, bool);
 type SchemaExportResult = (SchemaRef, Result<ExportedRows>);
 
 pub fn inspect(trace: PathBuf, format: OutputFormat, limit: usize) -> Result<()> {
@@ -468,8 +468,20 @@ pub fn summary(
         excerpt_budget,
     )?;
     let indexed_rows = cache::row_count_scoped(&conn, Some(preset), resolved_run.as_deref())?;
+    let truncated_tables =
+        cache::meta_entries_with_prefix(&conn, &format!("truncated:{}:", preset.as_str()))?
+            .into_iter()
+            .filter(|(key, value)| {
+                value == "true"
+                    && resolved_run.as_deref().is_none_or(|run| {
+                        key.split(':')
+                            .nth(2)
+                            .is_some_and(|table_run| table_run == run)
+                    })
+            })
+            .count();
     let empty = findings.is_empty();
-    let note = if empty && indexed_rows == 0 {
+    let mut note = if empty && indexed_rows == 0 {
         let mut note = match preset {
             Preset::Ai => "no Core AI hardware rows captured; workload may be CPU-only or ANE/GPU AI instrumentation unsupported".to_string(),
             Preset::Audio => "no audio rows captured; this machine may have no active audio device/stream".to_string(),
@@ -487,6 +499,11 @@ pub fn summary(
     } else {
         "schema-aware compact summary; use evidence IDs for drill/raw".to_string()
     };
+    if truncated_tables > 0 {
+        note.push_str(&format!(
+            "; partial coverage: {truncated_tables} table(s) capped; counts are lower bounds"
+        ));
+    }
     let mut next_commands = findings
         .iter()
         .take(3)
@@ -962,6 +979,7 @@ fn build_index(
         cache::set_meta(conn, "parser_version", cache::PARSER_VERSION)?;
         cache::set_meta(conn, "trace_fingerprint", &cache_info.trace_fingerprint)?;
         cache::set_meta(conn, "complete", "false")?;
+        cache::clear_truncation_meta(conn)?;
         if let Some(target_name) = target_name.as_deref() {
             cache::set_meta(conn, "target_name", target_name)?;
         }
@@ -1015,11 +1033,11 @@ fn build_index(
         unique_schemas.into_values().collect(),
         limit_rows_per_table,
     );
-    let mut export_cache = HashMap::<String, (Vec<u8>, Vec<ParsedRow>)>::new();
+    let mut export_cache = HashMap::<String, (Vec<u8>, Vec<ParsedRow>, bool)>::new();
     for (schema, result) in exported {
         match result {
-            Ok((xml, rows)) => {
-                export_cache.insert(schema.suggested_xpath, (xml, rows));
+            Ok((xml, rows, capped)) => {
+                export_cache.insert(schema.suggested_xpath, (xml, rows, capped));
             }
             Err(err) => warnings.push(format!(
                 "failed to export {} table {} ({}): {}",
@@ -1029,7 +1047,7 @@ fn build_index(
     }
 
     for task in tasks {
-        let Some((xml, rows)) = export_cache.get(&task.schema.suggested_xpath) else {
+        let Some((xml, rows, capped)) = export_cache.get(&task.schema.suggested_xpath) else {
             continue;
         };
         let table_evidence = table_evidence_id(task.preset, &task.schema);
@@ -1071,6 +1089,18 @@ fn build_index(
                 .collect::<Vec<_>>();
             rows_indexed = indexed_rows.len();
             cache::insert_rows(conn, &indexed_rows)?;
+            if *capped {
+                cache::set_meta(
+                    conn,
+                    &format!(
+                        "truncated:{}:{}:{}",
+                        task.preset.as_str(),
+                        task.schema.run,
+                        task.schema.table_index
+                    ),
+                    "true",
+                )?;
+            }
             Ok(())
         })?;
         exported_tables.push(ExportedTable {
@@ -1141,11 +1171,11 @@ fn export_schemas_parallel(
                     };
                     let result =
                         xctrace::export_xpath(&trace, &schema.suggested_xpath).and_then(|xml| {
-                            let rows = parse_rows(
-                                &xml,
-                                row_limit_for_schema(&schema, limit_rows_per_table),
-                            )?;
-                            Ok((xml, rows))
+                            let row_limit = row_limit_for_schema(&schema, limit_rows_per_table);
+                            let rows = parse_rows(&xml, row_limit)?;
+                            let capped = export_xml_capped(&xml)
+                                || (rows.len() >= row_limit && count_row_tags(&xml) > rows.len());
+                            Ok((xml, rows, capped))
                         });
                     out.push((schema, result));
                 }
@@ -1166,6 +1196,20 @@ fn export_schemas_parallel(
             .then(left.table_index.cmp(&right.table_index))
     });
     out
+}
+
+fn export_xml_capped(xml: &[u8]) -> bool {
+    let mut end = xml.len();
+    while end > 0 && xml[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    !xml[..end].ends_with(b"</trace-query-result>")
+}
+
+fn count_row_tags(xml: &[u8]) -> usize {
+    xml.windows(b"<row".len())
+        .filter(|window| *window == b"<row")
+        .count()
 }
 
 fn row_limit_for_schema(schema: &SchemaRef, configured: usize) -> usize {

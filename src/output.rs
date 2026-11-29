@@ -79,7 +79,7 @@ fn compact_value_inner(value: Value, trace: Option<&str>) -> Value {
                 };
                 let value = if matches!(
                     key_name.as_deref(),
-                    Some("next_commands") | Some("recommended_next")
+                    Some("next_commands") | Some("recommended_next") | Some("next")
                 ) {
                     add_trace_assignment(value, trace)
                 } else {

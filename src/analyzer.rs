@@ -86,26 +86,25 @@ struct SummaryOutput {
 
 #[derive(Debug, Serialize)]
 struct DiagnoseOutput {
-    v: &'static str,
+    kind: &'static str,
     trace: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     run: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     target: Option<String>,
     rows: usize,
+    #[serde(rename = "cpu_mix")]
     mix: String,
+    #[serde(rename = "root_cause")]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     rca: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     top: Vec<String>,
+    #[serde(rename = "main_thread")]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     main: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     swift: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    src: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    ev: Vec<String>,
     next: Vec<String>,
 }
 
@@ -607,12 +606,6 @@ pub fn diagnose(
         .filter(|agg| is_main_thread(agg.thread.as_deref(), &agg.first_excerpt))
         .take(limit.max(1))
         .collect::<Vec<_>>();
-    let mut source_hints = source_hints(repo.as_deref(), &top_aggs, &main_aggs)?;
-
-    source_hints.sort();
-    source_hints.dedup();
-    source_hints.truncate(6);
-
     let top = top_aggs
         .iter()
         .map(|agg| compact_cpu_line(agg, repo.as_deref(), false))
@@ -663,7 +656,7 @@ pub fn diagnose(
         });
 
     let mut output = DiagnoseOutput {
-        v: "aitrace.diagnose.v1",
+        kind: "aitrace.diagnose.v1",
         trace: trace.display().to_string(),
         run: resolved_run,
         target,
@@ -673,8 +666,6 @@ pub fn diagnose(
         top,
         main,
         swift,
-        src: source_hints,
-        ev: Vec::new(),
         next,
     };
     trim_diagnose_to_budget(&mut output, budget, format);
@@ -4706,14 +4697,10 @@ fn trim_diagnose_to_budget(output: &mut DiagnoseOutput, budget: usize, format: O
             output.main.pop();
         } else if output.swift.len() > 1 {
             output.swift.pop();
-        } else if output.src.len() > 1 {
-            output.src.pop();
         } else if output.top.len() > 1 {
             output.top.pop();
         } else if output.main.len() > 1 {
             output.main.pop();
-        } else if output.ev.len() > 3 {
-            output.ev.pop();
         } else if output.rca.len() > 3 {
             output.rca.pop();
         } else {
@@ -6615,22 +6602,6 @@ fn is_system_text(text: &str) -> bool {
 
 fn contains_any(text: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| text.contains(needle))
-}
-
-fn source_hints(repo: Option<&Path>, top: &[&CpuAgg], main: &[&CpuAgg]) -> Result<Vec<String>> {
-    let Some(repo) = repo else {
-        return Ok(Vec::new());
-    };
-    let mut out = Vec::new();
-    for agg in top.iter().chain(main.iter()) {
-        if let Some(src) = source_hint_for_symbol(Some(repo), &agg.symbol)? {
-            out.push(format!("{} {}", short_symbol(&agg.symbol, 72), src));
-        }
-        if out.len() >= 8 {
-            break;
-        }
-    }
-    Ok(out)
 }
 
 fn source_hint_for_symbol(repo: Option<&Path>, symbol: &str) -> Result<Option<String>> {

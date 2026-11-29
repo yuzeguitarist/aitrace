@@ -397,6 +397,13 @@ fn findings_for_preset(
     } else if uses_event_aggregation(preset) {
         let rows =
             cache::load_rows_for_preset(conn, preset, resolved_run, None, thread, false, 250_000)?;
+        let rows = if let Some(target) = target {
+            rows.into_iter()
+                .filter(|row| row_matches_target_process(&row.flat_text, target))
+                .collect()
+        } else {
+            rows
+        };
         if preset == Preset::Network {
             network_findings_from_rows(rows, limit, excerpt_budget)
         } else {
@@ -986,6 +993,7 @@ fn build_index(
     limit_rows_per_table: usize,
     force: bool,
 ) -> Result<IndexOutput> {
+    let selected = selected_presets(preset);
     if force {
         cache::clear_index(conn)?;
     }
@@ -1007,7 +1015,10 @@ fn build_index(
         cache::set_meta(conn, "parser_version", cache::PARSER_VERSION)?;
         cache::set_meta(conn, "trace_fingerprint", &cache_info.trace_fingerprint)?;
         cache::set_meta(conn, "complete", "false")?;
-        cache::clear_truncation_meta(conn)?;
+        cache::clear_truncation_meta_for_presets(
+            conn,
+            &selected.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+        )?;
         if let Some(target_name) = target_name.as_deref() {
             cache::set_meta(conn, "target_name", target_name)?;
         }
@@ -1020,7 +1031,6 @@ fn build_index(
         Ok(())
     })?;
 
-    let selected = selected_presets(preset);
     let mut warnings = Vec::new();
     let mut exported_tables = Vec::new();
     let mut tasks = Vec::new();
@@ -1074,8 +1084,12 @@ fn build_index(
         }
     }
 
+    let mut incomplete_presets = Vec::<Preset>::new();
     for task in tasks {
         let Some((xml, rows, capped)) = export_cache.get(&task.schema.suggested_xpath) else {
+            if !incomplete_presets.contains(&task.preset) {
+                incomplete_presets.push(task.preset);
+            }
             continue;
         };
         let table_evidence = table_evidence_id(task.preset, &task.schema);
@@ -1146,8 +1160,20 @@ fn build_index(
         .clone()
         .or_else(|| toc.runs.last().map(|run| run.number.clone()));
     with_transaction(conn, |conn| {
-        cache::set_meta(conn, "complete", "true")?;
-        for preset in selected.iter().copied() {
+        cache::set_meta(
+            conn,
+            "complete",
+            if incomplete_presets.is_empty() {
+                "true"
+            } else {
+                "false"
+            },
+        )?;
+        for preset in selected
+            .iter()
+            .copied()
+            .filter(|preset| !incomplete_presets.contains(preset))
+        {
             cache::set_meta(conn, &format!("indexed:{}:any", preset.as_str()), "true")?;
             if let Some(run) = indexed_run_marker.as_deref() {
                 cache::set_meta(
@@ -4195,7 +4221,11 @@ fn cpu_symbols_for_row(row: &IndexedRow) -> Vec<String> {
             }
         }
     }
-    candidates.extend(symbols_from_text(&row.flat_text));
+    if frames.is_empty() {
+        candidates.extend(symbols_from_text(&row.flat_text));
+    } else {
+        candidates.extend(frames.iter().map(|(symbol, _)| symbol.clone()));
+    }
     if let Some(symbol) = &row.symbol_hint {
         candidates.insert(0, normalize_swift_symbol(symbol));
     }

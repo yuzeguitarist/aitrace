@@ -208,11 +208,18 @@ fn run_export_xpath(trace: &Path, xpath: &str) -> Result<(ExitStatus, Vec<u8>, V
             );
             return Ok((status, Vec::new(), stderr));
         }
-        std::thread::sleep(Duration::from_millis(15));
+        std::thread::sleep(Duration::from_millis(3));
     };
 
     let mut xml = if out_path.exists() {
-        fs::read(&out_path).with_context(|| format!("failed to read {}", out_path.display()))?
+        use std::io::Read;
+        let file = File::open(&out_path)
+            .with_context(|| format!("failed to open {}", out_path.display()))?;
+        let mut buf = Vec::new();
+        file.take(max_bytes)
+            .read_to_end(&mut buf)
+            .with_context(|| format!("failed to read {}", out_path.display()))?;
+        buf
     } else {
         Vec::new()
     };

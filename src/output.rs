@@ -586,8 +586,8 @@ fn compact_string_value(value: Value, trace: Option<&str>, evidence: Option<&str
     }
     let mut compact = text;
     if let Some(trace) = trace.filter(|trace| !trace.is_empty()) {
-        compact = compact.replace(trace, "$TRACE");
-        compact = compact.replace("'$TRACE'", "$TRACE");
+        compact = compact.replace(trace, "\"$TRACE\"");
+        compact = compact.replace("'\"$TRACE\"'", "\"$TRACE\"");
     }
     if let Some(evidence) = evidence.filter(|evidence| !evidence.is_empty()) {
         compact = compact.replace(evidence, "$EV");
@@ -695,7 +695,7 @@ next:
         assert!(compact.contains("schemas: |-"));
         assert!(compact.contains("run|tables|schema"));
         assert!(compact.contains("1|14|time-profile"));
-        assert!(compact.contains("- aitrace drill $TRACE c:1:14:6"));
+        assert!(compact.contains("- aitrace drill \"$TRACE\" c:1:14:6"));
     }
 
     #[test]
@@ -826,10 +826,10 @@ findings:
         )
         .unwrap();
         let compact = serde_yaml::to_string(&compact_value(value)).unwrap();
-        assert!(compact.contains("next=aitrace drill $TRACE $EV --depth 8 --budget 1000"));
+        assert!(compact.contains("next=aitrace drill \"$TRACE\" $EV --depth 8 --budget 1000"));
         assert!(compact.contains("severity|title|score|evidence"));
         assert!(compact.contains("- TRACE=fixtures/system-trace.trace"));
-        assert!(compact.contains("- aitrace drill $TRACE ts:1:13:22 --budget 1000"));
+        assert!(compact.contains("- aitrace drill \"$TRACE\" ts:1:13:22 --budget 1000"));
         assert!(!compact.contains("|next"));
     }
 
@@ -847,7 +847,7 @@ findings:
         let verbose = serde_yaml::to_string(&probe).unwrap();
         assert!(compact.contains("findings:"));
         assert!(compact.contains("ev:c:1:2:3"));
-        assert!(compact.contains("aitrace drill $TRACE $EV --depth 8 --budget 1000"));
+        assert!(compact.contains("aitrace drill \"$TRACE\" $EV --depth 8 --budget 1000"));
         assert!(compact.len() * 100 / verbose.len() < 90);
     }
 }

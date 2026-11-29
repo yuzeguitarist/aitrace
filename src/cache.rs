@@ -7,7 +7,6 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
 use std::fs::OpenOptions;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -187,21 +186,7 @@ fn fingerprint_path(root: &Path, path: &Path, hasher: &mut Hasher) -> Result<()>
         }
     }
 
-    if meta.is_file() {
-        let mut file = fs::File::open(path)
-            .with_context(|| format!("failed to open {} for fingerprinting", path.display()))?;
-        let mut buf = [0u8; 64 * 1024];
-        let mut remaining = 1024 * 1024usize;
-        while remaining > 0 {
-            let chunk_len = buf.len().min(remaining);
-            let read_len = file.read(&mut buf[..chunk_len])?;
-            if read_len == 0 {
-                break;
-            }
-            hasher.update(&buf[..read_len]);
-            remaining -= read_len;
-        }
-    } else if meta.is_dir() {
+    if meta.is_dir() {
         let mut entries = fs::read_dir(path)?
             .flatten()
             .map(|entry| entry.path())
@@ -317,8 +302,13 @@ pub fn meta_entries_with_prefix(conn: &Connection, prefix: &str) -> Result<Vec<(
         .map_err(Into::into)
 }
 
-pub fn clear_truncation_meta(conn: &Connection) -> Result<()> {
-    conn.execute("DELETE FROM trace_meta WHERE key LIKE 'truncated:%'", [])?;
+pub fn clear_truncation_meta_for_presets(conn: &Connection, presets: &[&str]) -> Result<()> {
+    for (key, _) in meta_entries_with_prefix(conn, "truncated:")? {
+        let preset = key.split(':').nth(1).unwrap_or_default();
+        if presets.contains(&preset) {
+            conn.execute("DELETE FROM trace_meta WHERE key = ?1", params![key])?;
+        }
+    }
     Ok(())
 }
 

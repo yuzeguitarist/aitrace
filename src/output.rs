@@ -255,10 +255,11 @@ fn compact_finding_table(value: Value, trace: Option<&str>) -> Value {
         })
         .collect::<Vec<_>>();
     let uniform_value = |key: &str| -> Option<String> {
-        let mut values = rows.iter().filter_map(|row| {
+        let mut values = rows.iter().map(|row| {
             row.as_mapping()
                 .and_then(|row| row.get(Value::String(key.to_string())))
                 .map(yaml_scalar_text)
+                .unwrap_or_default()
         });
         let first = values.next()?;
         (!first.is_empty() && values.all(|value| value == first)).then_some(first)

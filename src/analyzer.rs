@@ -2736,7 +2736,7 @@ fn memory_findings_from_rows(
     };
     let mut out = Vec::new();
     for agg in leaks.into_iter().take(leaks_take) {
-        out.push(leak_finding(&agg, out.len() + 1, excerpt_budget));
+        out.push(leak_finding(&agg, target, out.len() + 1, excerpt_budget));
     }
     for row in stats.into_iter().take(stats_take) {
         out.push(memory_stats_finding(&row, out.len() + 1, excerpt_budget));
@@ -2763,21 +2763,36 @@ fn leak_score(agg: &LeakAgg, target: Option<&str>) -> f64 {
     agg.total_bytes / 1024.0 + agg.count as f64 * 10.0 + target_boost
 }
 
-fn leak_finding(agg: &LeakAgg, index: usize, excerpt_budget: usize) -> Finding {
+fn leak_finding(
+    agg: &LeakAgg,
+    target: Option<&str>,
+    index: usize,
+    excerpt_budget: usize,
+) -> Finding {
     let title = if agg.frame == "unknown" || agg.frame == agg.object {
         agg.object.clone()
     } else {
         format!("{} leaks {}", agg.frame, agg.object)
     };
+    let target_match = target.is_some_and(|target| {
+        agg.library.eq_ignore_ascii_case(target) || agg.frame.contains(target)
+    });
+    let severity = if target_match {
+        if agg.total_bytes >= 16.0 * 1024.0 || agg.count >= 5 {
+            "high"
+        } else {
+            "medium"
+        }
+    } else if agg.total_bytes >= 1024.0 * 1024.0 {
+        "high"
+    } else if agg.total_bytes >= 64.0 * 1024.0 || agg.count >= 500 {
+        "medium"
+    } else {
+        "low"
+    };
     Finding {
         id: format!("memory.hotspot.{index}"),
-        severity: if agg.total_bytes >= 1024.0 * 1024.0 || agg.count >= 100 {
-            "high"
-        } else if agg.total_bytes >= 16.0 * 1024.0 || agg.count >= 5 {
-            "medium"
-        } else {
-            "low"
-        },
+        severity,
         title: output::truncate_chars(&title, 96),
         symbol: None,
         module: (!agg.library.is_empty()).then(|| agg.library.clone()),
@@ -2789,11 +2804,10 @@ fn leak_finding(agg: &LeakAgg, index: usize, excerpt_budget: usize) -> Finding {
         evidence: agg.first_evidence.clone(),
         excerpt: output::truncate_chars(
             &format!(
-                "leaked={} n={} peak={} lib={}",
+                "leaked={} n={} peak={}",
                 format_bytes_compact(agg.total_bytes),
                 agg.count,
-                format_bytes_compact(agg.max_size),
-                output::truncate_chars(&agg.library, 40)
+                format_bytes_compact(agg.max_size)
             ),
             excerpt_budget.max(96),
         ),

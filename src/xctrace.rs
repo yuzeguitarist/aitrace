@@ -268,7 +268,10 @@ pub fn run_issue_messages(trace: &Path) -> Vec<String> {
                 conn.prepare("SELECT ZMESSAGE FROM ZISSUE WHERE ZMESSAGE IS NOT NULL LIMIT 3")
             {
                 if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
-                    let messages = rows.flatten().collect::<Vec<_>>();
+                    let messages = rows
+                        .flatten()
+                        .filter(|message| !message.contains("Data stream: Time Mapping"))
+                        .collect::<Vec<_>>();
                     if !messages.is_empty() {
                         return messages;
                     }

@@ -75,6 +75,14 @@ fn compact_value_inner(value: Value, trace: Option<&str>) -> Value {
                 } else {
                     compact_value_inner(value, trace)
                 };
+                let value = if matches!(
+                    key_name.as_deref(),
+                    Some("next_commands") | Some("recommended_next")
+                ) {
+                    add_trace_assignment(value, trace)
+                } else {
+                    value
+                };
                 let key = match key {
                     Value::String(key) => Value::String(compact_key(&key).to_string()),
                     key => key,
@@ -239,6 +247,32 @@ fn compact_finding_table(value: Value, trace: Option<&str>) -> Value {
         if let Some(value) = uniform_value(key) {
             metadata.push(format!("{short}={}", escape_schema_table_field(&value)));
             present.retain(|(present_key, _)| *present_key != key);
+        }
+    }
+    let compacted_next_values = rows
+        .iter()
+        .map(|row| {
+            let row = row.as_mapping().expect("validated finding row");
+            let next = row
+                .get(Value::String("next".to_string()))
+                .map(yaml_scalar_text)
+                .unwrap_or_default();
+            let evidence = row
+                .get(Value::String("evidence".to_string()))
+                .map(yaml_scalar_text);
+            match compact_string_value(Value::String(next), trace, evidence.as_deref()) {
+                Value::String(value) => value,
+                _ => String::new(),
+            }
+        })
+        .collect::<Vec<_>>();
+    if let Some(first) = compacted_next_values
+        .first()
+        .filter(|value| !value.is_empty())
+    {
+        if compacted_next_values.iter().all(|value| value == first) {
+            metadata.push(format!("nx={}", escape_schema_table_field(first)));
+            present.retain(|(key, _)| *key != "next");
         }
     }
     let schema_prefix = if present.iter().any(|(key, _)| *key == "schema") {
@@ -408,6 +442,37 @@ fn remove_duplicate_value(mapping: &mut Mapping, primary: &str, duplicate: &str)
         .is_some_and(|(primary, duplicate)| primary == duplicate);
     if should_remove {
         mapping.remove(&duplicate_key);
+    }
+}
+
+fn add_trace_assignment(value: Value, trace: Option<&str>) -> Value {
+    let Some(trace) = trace.filter(|trace| !trace.is_empty()) else {
+        return value;
+    };
+    let Value::Sequence(values) = value else {
+        return value;
+    };
+    if !values.iter().any(|value| {
+        value
+            .as_str()
+            .is_some_and(|command| command.contains("$TRACE"))
+    }) {
+        return Value::Sequence(values);
+    }
+    let mut out = Vec::with_capacity(values.len() + 1);
+    out.push(Value::String(format!("TRACE={}", shell_quote(trace))));
+    out.extend(values);
+    Value::Sequence(out)
+}
+
+fn shell_quote(value: &str) -> String {
+    if value
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-' | ':'))
+    {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
     }
 }
 
@@ -675,6 +740,39 @@ findings:
         assert!(compact.contains("|count-metric|"));
         assert!(compact.contains("|duration-metric|"));
         assert!(!compact.contains("|metal-perf-overview-layer-count-metric|"));
+    }
+
+    #[test]
+    fn compact_output_hoists_uniform_next_and_makes_trace_copyable() {
+        let value = serde_yaml::from_str::<Value>(
+            r#"
+trace: fixtures/system-trace.trace
+next_commands:
+- aitrace drill fixtures/system-trace.trace ts:1:13:22 --budget 1000
+findings:
+- id: thread-state.hotspot.1
+  severity: medium
+  title: main Blocked
+  score: 1020.4
+  schema: thread-state
+  evidence: ts:1:67:1
+  next: aitrace drill fixtures/system-trace.trace ts:1:67:1 --depth 8 --budget 1000
+- id: thread-state.hotspot.2
+  severity: low
+  title: worker Blocked
+  score: 709.8
+  schema: thread-state
+  evidence: ts:1:13:14
+  next: aitrace drill fixtures/system-trace.trace ts:1:13:14 --depth 8 --budget 1000
+"#,
+        )
+        .unwrap();
+        let compact = serde_yaml::to_string(&compact_value(value)).unwrap();
+        assert!(compact.contains("nx=aitrace drill $TRACE $EV --depth 8 --budget 1000"));
+        assert!(compact.contains("sev|ti|s|ev"));
+        assert!(compact.contains("- TRACE=fixtures/system-trace.trace"));
+        assert!(compact.contains("- aitrace drill $TRACE ts:1:13:22 --budget 1000"));
+        assert!(!compact.contains("|nx"));
     }
 
     #[test]

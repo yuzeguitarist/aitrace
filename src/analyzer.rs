@@ -603,10 +603,12 @@ pub fn diagnose(
     let top_aggs = aggs.iter().take(limit.max(1)).collect::<Vec<_>>();
     let main_aggs = aggs
         .iter()
-        .filter(|agg| is_main_thread(agg.thread.as_deref(), &agg.first_excerpt))
+        .filter(|agg| {
+            is_main_thread(agg.thread.as_deref(), &agg.first_excerpt) && agg.total_weight >= 16.7
+        })
         .take(limit.max(1))
         .collect::<Vec<_>>();
-    let top = top_aggs
+    let mut top = top_aggs
         .iter()
         .map(|agg| compact_cpu_line(agg, repo.as_deref(), false))
         .collect::<Result<Vec<_>>>()?;
@@ -629,6 +631,17 @@ pub fn diagnose(
     let mut rca = rca_lines(&aggs, &rows, repo.as_deref(), target.as_deref())?;
     if aggs.is_empty() {
         rca.push("no CPU samples captured; use summary auto view for this template".to_string());
+    }
+    let rca_evidence = rca
+        .iter()
+        .filter_map(|line| evidence_from_line(line))
+        .collect::<BTreeSet<_>>();
+    if !rca_evidence.is_empty() {
+        top.retain(|line| {
+            evidence_from_line(line)
+                .map(|evidence| !rca_evidence.contains(&evidence))
+                .unwrap_or(true)
+        });
     }
     let mut ev = Vec::new();
     for line in rca.iter().chain(top.iter()).chain(main.iter()) {

@@ -3,9 +3,8 @@ use std::env;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::{Builder, TempDir};
-use wait_timeout::ChildExt;
 
 pub fn xcrun_path() -> Option<PathBuf> {
     which_in_path("xcrun")
@@ -177,12 +176,25 @@ fn run_export_xpath(trace: &Path, xpath: &str) -> Result<(ExitStatus, Vec<u8>, V
         })?;
 
     let timeout = export_timeout();
-    let status = match child
-        .wait_timeout(timeout)
-        .context("failed to wait for xcrun xctrace export --xpath")?
-    {
-        Some(status) => status,
-        None => {
+    let max_bytes = export_output_cap_bytes();
+    let started = Instant::now();
+    let mut truncated = false;
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .context("failed to wait for xcrun xctrace export --xpath")?
+        {
+            break status;
+        }
+        let output_len = fs::metadata(&out_path).map(|meta| meta.len()).unwrap_or(0);
+        if output_len > max_bytes {
+            truncated = true;
+            let _ = child.kill();
+            break child
+                .wait()
+                .context("failed to reap output-capped xctrace export")?;
+        }
+        if started.elapsed() >= timeout {
             let _ = child.kill();
             let status = child
                 .wait()
@@ -196,17 +208,39 @@ fn run_export_xpath(trace: &Path, xpath: &str) -> Result<(ExitStatus, Vec<u8>, V
             );
             return Ok((status, Vec::new(), stderr));
         }
+        std::thread::sleep(Duration::from_millis(15));
     };
 
-    let xml = if out_path.exists() {
+    let mut xml = if out_path.exists() {
         fs::read(&out_path).with_context(|| format!("failed to read {}", out_path.display()))?
     } else {
         Vec::new()
     };
-    let stderr = fs::read(&err_path).unwrap_or_default();
+    if truncated {
+        if let Some(pos) = xml
+            .windows(b"</row>".len())
+            .rposition(|window| window == b"</row>")
+        {
+            xml.truncate(pos + b"</row>".len());
+        }
+    }
+    let mut stderr = fs::read(&err_path).unwrap_or_default();
+    if truncated {
+        if !stderr.is_empty() && !stderr.ends_with(b"\n") {
+            stderr.push(b'\n');
+        }
+        stderr.extend(format!("xctrace export capped after {} bytes", max_bytes).into_bytes());
+    }
     Ok((status, xml, stderr))
 }
 
+fn export_output_cap_bytes() -> u64 {
+    env::var("AITRACE_XCTRACE_EXPORT_MAX_BYTES")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|bytes| *bytes >= 1024 * 1024)
+        .unwrap_or(16 * 1024 * 1024)
+}
 fn export_timeout() -> Duration {
     let secs = std::env::var("AITRACE_XCTRACE_TIMEOUT_SECS")
         .ok()

@@ -357,6 +357,17 @@ pub fn summary(
             250_000,
         )?;
         concurrency_findings_from_rows(&trace, rows, limit, budget / limit.max(1).max(2))
+    } else if preset == Preset::Memory {
+        let rows = cache::load_rows_for_preset(
+            &conn,
+            preset,
+            resolved_run.as_deref(),
+            None,
+            thread.as_deref(),
+            false,
+            250_000,
+        )?;
+        memory_findings_from_rows(rows, target.as_deref(), limit, budget / limit.max(1).max(2))
     } else if uses_event_aggregation(preset) {
         let rows = cache::load_rows_for_preset(
             &conn,
@@ -1633,6 +1644,7 @@ fn is_memory_schema(schema_name: &str) -> bool {
     matches!(
         name.as_str(),
         "allocations.statistics"
+            | "allocations.allocations-list"
             | "vm-tracker.regions-map"
             | "virtual-memory"
             | "vm-tracker"
@@ -2341,6 +2353,237 @@ fn concurrency_agg_score(agg: &ConcurrencyAgg) -> f64 {
         })
         .unwrap_or(false);
     agg.total_ms * 20.0 + agg.count as f64 + if interesting { 500.0 } else { 0.0 }
+}
+
+#[derive(Debug, Clone)]
+struct MemoryAllocAgg {
+    category: String,
+    categories: HashMap<String, usize>,
+    caller: String,
+    library: String,
+    total_bytes: f64,
+    live_bytes: f64,
+    count: usize,
+    live_count: usize,
+    first_evidence: String,
+    first_schema: String,
+}
+
+fn memory_findings_from_rows(
+    rows: Vec<IndexedRow>,
+    target: Option<&str>,
+    limit: usize,
+    excerpt_budget: usize,
+) -> Vec<Finding> {
+    let mut stats = Vec::<IndexedRow>::new();
+    let mut allocs = HashMap::<String, MemoryAllocAgg>::new();
+    let mut other = Vec::<IndexedRow>::new();
+
+    for row in rows {
+        if row.schema_name == "allocations.allocations-list" {
+            let category =
+                first_attr(&row.flat_text, &["category"]).unwrap_or_else(|| "unknown".to_string());
+            let caller = first_attr(&row.flat_text, &["responsible-caller"])
+                .filter(|caller| !caller.contains("Call stack limit reached"))
+                .unwrap_or_else(|| "unknown".to_string());
+            let library = first_attr(&row.flat_text, &["responsible-library"]).unwrap_or_default();
+            let key = format!("{caller}|{library}");
+            let size = numeric_attr(&row.flat_text, &["size"]).unwrap_or(0.0);
+            let live = attr_value(&row.flat_text, "live")
+                .map(|value| value == "true")
+                .unwrap_or(false);
+            let entry = allocs.entry(key).or_insert_with(|| MemoryAllocAgg {
+                category: category.clone(),
+                categories: HashMap::new(),
+                caller,
+                library,
+                total_bytes: 0.0,
+                live_bytes: 0.0,
+                count: 0,
+                live_count: 0,
+                first_evidence: row.evidence_id.clone(),
+                first_schema: row.schema_name.clone(),
+            });
+            *entry.categories.entry(category).or_insert(0) += 1;
+            entry.total_bytes += size;
+            entry.count += 1;
+            if live {
+                entry.live_bytes += size;
+                entry.live_count += 1;
+            }
+        } else if row.schema_name == "allocations.statistics" {
+            stats.push(row);
+        } else {
+            other.push(row);
+        }
+    }
+
+    if stats.iter().any(|row| {
+        attr_value(&row.flat_text, "category").as_deref() == Some("All Heap & Anonymous VM")
+    }) {
+        stats.retain(|row| {
+            attr_value(&row.flat_text, "category").as_deref() != Some("All Heap Allocations")
+        });
+    }
+    stats.sort_by(|a, b| {
+        memory_stats_score(&b.flat_text)
+            .total_cmp(&memory_stats_score(&a.flat_text))
+            .then(a.row_index.cmp(&b.row_index))
+    });
+    other.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then(a.row_index.cmp(&b.row_index))
+    });
+    let mut callers = allocs.into_values().collect::<Vec<_>>();
+    callers.sort_by(|a, b| {
+        memory_alloc_score(b, target)
+            .total_cmp(&memory_alloc_score(a, target))
+            .then(b.count.cmp(&a.count))
+    });
+
+    let stats_take = if callers.is_empty() {
+        limit
+    } else {
+        (limit / 3).clamp(1, 2)
+    };
+    let mut out = Vec::new();
+    for row in stats.into_iter().take(stats_take) {
+        out.push(memory_stats_finding(&row, out.len() + 1, excerpt_budget));
+    }
+    for agg in callers.into_iter().take(limit.saturating_sub(out.len())) {
+        out.push(memory_alloc_finding(
+            &agg,
+            target,
+            out.len() + 1,
+            excerpt_budget,
+        ));
+    }
+    for row in other.into_iter().take(limit.saturating_sub(out.len())) {
+        out.push(memory_stats_finding(&row, out.len() + 1, excerpt_budget));
+    }
+    out
+}
+
+fn memory_categories(agg: &MemoryAllocAgg) -> String {
+    let mut categories = agg.categories.iter().collect::<Vec<_>>();
+    categories.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    let categories = categories
+        .into_iter()
+        .take(2)
+        .map(|(category, _)| output::truncate_chars(category, 24))
+        .collect::<Vec<_>>();
+    categories.join("+")
+}
+
+fn memory_stats_score(text: &str) -> f64 {
+    let persistent = numeric_attr(text, &["persistent-bytes", "resident-size", "dirty-size"])
+        .unwrap_or(0.0)
+        / 1_048_576.0;
+    let transient =
+        numeric_attr(text, &["transient-bytes", "total-bytes"]).unwrap_or(0.0) / 1_048_576.0;
+    persistent * 100.0 + transient * 2.0
+}
+
+fn memory_alloc_score(agg: &MemoryAllocAgg, target: Option<&str>) -> f64 {
+    let live_mb = agg.live_bytes / 1_048_576.0;
+    let total_mb = agg.total_bytes / 1_048_576.0;
+    let target_boost = target
+        .filter(|target| agg.library.eq_ignore_ascii_case(target) || agg.caller.contains(target))
+        .map(|_| 250.0)
+        .unwrap_or(0.0);
+    live_mb * 100.0 + total_mb * 2.0 + (agg.count as f64).ln_1p() * 10.0 + target_boost
+}
+
+fn memory_stats_finding(row: &IndexedRow, index: usize, excerpt_budget: usize) -> Finding {
+    let live = numeric_attr(
+        &row.flat_text,
+        &["persistent-bytes", "resident-size", "dirty-size"],
+    )
+    .unwrap_or(0.0);
+    Finding {
+        id: format!("memory.hotspot.{index}"),
+        severity: if live >= 512.0 * 1024.0 * 1024.0 {
+            "high"
+        } else if live >= 64.0 * 1024.0 * 1024.0 {
+            "medium"
+        } else {
+            "low"
+        },
+        title: output::truncate_chars(
+            &first_attr(&row.flat_text, &["category", "name", "type"]).unwrap_or_else(|| {
+                row.symbol_hint
+                    .clone()
+                    .unwrap_or_else(|| row.schema_name.clone())
+            }),
+            96,
+        ),
+        symbol: None,
+        module: None,
+        thread: row.thread_hint.as_deref().map(compact_thread_display),
+        score: round1(memory_stats_score(&row.flat_text)),
+        percent_hint: None,
+        time_ms_hint: None,
+        schema: row.schema_name.clone(),
+        evidence: row.evidence_id.clone(),
+        excerpt: output::truncate_chars(&memory_excerpt(&row.flat_text), excerpt_budget.max(96)),
+        next: String::new(),
+    }
+}
+
+fn memory_alloc_finding(
+    agg: &MemoryAllocAgg,
+    target: Option<&str>,
+    index: usize,
+    excerpt_budget: usize,
+) -> Finding {
+    let known_caller = agg.caller != "unknown";
+    let title = if known_caller {
+        agg.caller.clone()
+    } else {
+        agg.category.clone()
+    };
+    Finding {
+        id: format!("memory.hotspot.{index}"),
+        severity: if agg.live_bytes >= 512.0 * 1024.0 * 1024.0 {
+            "high"
+        } else if agg.live_bytes >= 64.0 * 1024.0 * 1024.0 {
+            "medium"
+        } else {
+            "low"
+        },
+        title: output::truncate_chars(&title, 96),
+        symbol: Some(format!("live {}", format_bytes_compact(agg.live_bytes))),
+        module: (!agg.library.is_empty()).then(|| agg.library.clone()),
+        thread: None,
+        score: round1(memory_alloc_score(agg, target)),
+        percent_hint: None,
+        time_ms_hint: None,
+        schema: agg.first_schema.clone(),
+        evidence: agg.first_evidence.clone(),
+        excerpt: output::truncate_chars(
+            &format!(
+                "live={} total={} n={} live-n={} cat={}{}{}",
+                format_bytes_compact(agg.live_bytes),
+                format_bytes_compact(agg.total_bytes),
+                agg.count,
+                agg.live_count,
+                memory_categories(agg),
+                if known_caller {
+                    format!(" caller={}", output::truncate_chars(&agg.caller, 48))
+                } else {
+                    String::new()
+                },
+                if agg.library.is_empty() {
+                    String::new()
+                } else {
+                    format!(" lib={}", output::truncate_chars(&agg.library, 40))
+                }
+            ),
+            excerpt_budget.max(96),
+        ),
+        next: String::new(),
+    }
 }
 
 fn uses_event_aggregation(preset: Preset) -> bool {

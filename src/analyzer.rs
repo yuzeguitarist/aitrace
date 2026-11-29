@@ -209,18 +209,27 @@ pub fn inspect(trace: PathBuf, format: OutputFormat, limit: usize) -> Result<()>
     let recommended_next = available_views
         .iter()
         .take(4)
-        .map(|view| {
+        .enumerate()
+        .map(|(index, view)| {
             let budget = if view == "energy" || view == "diagnostics" {
                 1600
             } else {
                 1200
             };
-            format!(
-                "aitrace summary {} --preset {} --run latest --budget {}",
-                shell_quote(&trace),
-                view,
-                budget
-            )
+            if index == 0 {
+                format!(
+                    "aitrace summary {} --run latest --budget {}",
+                    shell_quote(&trace),
+                    budget
+                )
+            } else {
+                format!(
+                    "aitrace summary {} --preset {} --run latest --budget {}",
+                    shell_quote(&trace),
+                    view,
+                    budget
+                )
+            }
         })
         .collect::<Vec<_>>();
     let output = InspectOutput {
@@ -306,7 +315,7 @@ pub fn index(
 #[allow(clippy::too_many_arguments)]
 pub fn summary(
     trace: PathBuf,
-    preset: Preset,
+    preset: Option<Preset>,
     run: Option<String>,
     target: Option<String>,
     thread: Option<String>,
@@ -316,6 +325,10 @@ pub fn summary(
     no_auto_index: bool,
     format: OutputFormat,
 ) -> Result<()> {
+    let preset = match preset {
+        None | Some(Preset::Overview) => auto_preset_for_trace(&trace)?,
+        Some(preset) => preset,
+    };
     let (conn, cache_info, resolved_run) =
         ensure_index_for(&trace, Some(preset), no_auto_index, run.as_deref())?;
     let target = if preset == Preset::Memory {
@@ -1755,6 +1768,21 @@ fn available_views(schemas: &[SchemaRef]) -> Vec<String> {
         }
     }
     views
+}
+
+fn auto_preset_for_trace(trace: &Path) -> Result<Preset> {
+    let toc_xml = xctrace::export_toc(trace)?;
+    let toc = toc::parse_toc(&toc_xml)?;
+    let template = toc
+        .template_name
+        .clone()
+        .or_else(|| detect_template_name(trace));
+    let views = prioritize_views_for_trace(available_views(&toc.schemas), template.as_deref());
+    Ok(views
+        .first()
+        .and_then(|view| preset_from_long_name(view))
+        .filter(|preset| *preset != Preset::Overview)
+        .unwrap_or(Preset::Cpu))
 }
 
 fn prioritize_views_for_trace(mut views: Vec<String>, template: Option<&str>) -> Vec<String> {

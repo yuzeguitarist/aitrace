@@ -30,7 +30,7 @@ The installer selects the Apple Silicon or Intel release binary, verifies the ch
 Normally an agent only needs this happy path:
 
 ```bash
-aitrace inspect Deck.trace
+aitrace summary Deck.trace --run latest
 aitrace diagnose Deck.trace --target Deck --repo .
 ```
 
@@ -46,9 +46,10 @@ Use `raw` only when exact nearby evidence is required:
 aitrace raw Deck.trace c:1:14:6 --context 4 --budget 2500
 ```
 
-`summary` remains available when `inspect` recommends a non-CPU view, for example:
+`summary` auto-selects the best view for the Instruments template; use `inspect` only when you need alternatives or schema details:
 
 ```bash
+aitrace inspect Deck.trace
 aitrace summary Deck.trace --preset memory --target Deck --run latest
 ```
 
@@ -63,8 +64,8 @@ When analyzing Apple Instruments `.trace` bundles:
 
 1. Never run `xcrun xctrace` directly and never paste exported XML into the model.
 2. If the machine setup is unknown, run `aitrace doctor`.
-3. If the trace contents are unknown, run `aitrace inspect TRACE.trace` and copy one `rn` command.
-4. For CPU/performance analysis, run `aitrace diagnose TRACE.trace --target APP --repo .` first.
+3. Start with `aitrace summary TRACE.trace --run latest`; it auto-selects the best view. Run `inspect` only if output is empty or you need another view.
+4. For CPU/performance analysis, run `aitrace diagnose TRACE.trace --target APP --repo .` after summary.
 5. Copy commands from `nx` exactly after expanding `$TRACE` to top-level `t`; evidence IDs in those commands are already concrete.
 6. Evidence IDs such as `c:1:14:6` are opaque copyable tokens. Do not parse or invent them.
 7. Use `drill` for aggregated hotspot context. Use `raw` only when exact row/XML evidence is necessary.

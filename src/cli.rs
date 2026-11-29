@@ -69,9 +69,9 @@ pub enum Commands {
         /// Path to an Instruments .trace bundle.
         trace: PathBuf,
 
-        /// Analysis preset.
-        #[arg(long, value_enum, default_value_t = Preset::Cpu)]
-        preset: Preset,
+        /// Analysis preset. Omit to use the best view for the trace template; inspect prints exact commands.
+        #[arg(long, value_enum, hide_possible_values = true)]
+        preset: Option<Preset>,
 
         /// Run number to summarize, or "latest". Omit to summarize all indexed runs.
         #[arg(long)]

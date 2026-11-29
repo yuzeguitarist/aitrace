@@ -9,11 +9,11 @@ use quick_xml::Reader;
 use regex::Regex;
 use rusqlite::Connection;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 const RAW_TABLE_STORE_LIMIT_BYTES: usize = 128 * 1024 * 1024;
@@ -313,6 +313,96 @@ pub fn index(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn findings_for_preset(
+    conn: &Connection,
+    trace: &Path,
+    preset: Preset,
+    resolved_run: Option<&str>,
+    target: Option<&str>,
+    thread: Option<&str>,
+    hide_system: bool,
+    limit: usize,
+    excerpt_budget: usize,
+) -> Result<Vec<Finding>> {
+    let findings = if preset == Preset::Cpu {
+        let rows = cache::load_rows_for_preset(
+            conn,
+            preset,
+            resolved_run,
+            target,
+            thread,
+            hide_system,
+            250_000,
+        )?;
+        cpu_findings_from_rows(trace, rows, limit, excerpt_budget)
+    } else if preset == Preset::ThreadState {
+        let rows = cache::load_rows_for_preset(
+            conn,
+            preset,
+            resolved_run,
+            target,
+            thread,
+            hide_system,
+            250_000,
+        )?;
+        thread_state_findings_from_rows(trace, rows, target, limit, excerpt_budget)
+    } else if preset == Preset::Concurrency {
+        let rows = cache::load_rows_for_preset(
+            conn,
+            preset,
+            resolved_run,
+            target,
+            thread,
+            hide_system,
+            250_000,
+        )?;
+        concurrency_findings_from_rows(trace, rows, limit, excerpt_budget)
+    } else if preset == Preset::Memory {
+        let rows =
+            cache::load_rows_for_preset(conn, preset, resolved_run, None, thread, false, 250_000)?;
+        memory_findings_from_rows(rows, target, limit, excerpt_budget)
+    } else if uses_event_aggregation(preset) {
+        let rows =
+            cache::load_rows_for_preset(conn, preset, resolved_run, None, thread, false, 250_000)?;
+        event_findings_from_rows(preset, rows, limit, excerpt_budget)
+    } else if preset == Preset::CpuCounters {
+        let mut rows = cache::load_rows_for_preset(
+            conn,
+            preset,
+            resolved_run,
+            target,
+            thread,
+            hide_system,
+            500_000,
+        )?;
+        rows.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then(a.row_index.cmp(&b.row_index))
+        });
+        rows.truncate(limit);
+        findings_from_rows(preset, trace, rows, excerpt_budget)
+    } else {
+        let target_filter = if preset == Preset::Memory || preset == Preset::Health {
+            None
+        } else {
+            target
+        };
+        let rows = cache::load_top_rows(
+            conn,
+            preset,
+            resolved_run,
+            target_filter,
+            thread,
+            hide_system,
+            limit,
+        )?;
+        findings_from_rows(preset, trace, rows, excerpt_budget)
+    };
+    Ok(findings)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn summary(
     trace: PathBuf,
     preset: Option<Preset>,
@@ -336,101 +426,18 @@ pub fn summary(
     } else {
         target
     };
-    let findings = if preset == Preset::Cpu {
-        let rows = cache::load_rows_for_preset(
-            &conn,
-            preset,
-            resolved_run.as_deref(),
-            target.as_deref(),
-            thread.as_deref(),
-            hide_system,
-            250_000,
-        )?;
-        cpu_findings_from_rows(&trace, rows, limit, budget / limit.max(1).max(2))
-    } else if preset == Preset::ThreadState {
-        let rows = cache::load_rows_for_preset(
-            &conn,
-            preset,
-            resolved_run.as_deref(),
-            target.as_deref(),
-            thread.as_deref(),
-            hide_system,
-            250_000,
-        )?;
-        thread_state_findings_from_rows(
-            &trace,
-            rows,
-            target.as_deref(),
-            limit,
-            budget / limit.max(1).max(2),
-        )
-    } else if preset == Preset::Concurrency {
-        let rows = cache::load_rows_for_preset(
-            &conn,
-            preset,
-            resolved_run.as_deref(),
-            target.as_deref(),
-            thread.as_deref(),
-            hide_system,
-            250_000,
-        )?;
-        concurrency_findings_from_rows(&trace, rows, limit, budget / limit.max(1).max(2))
-    } else if preset == Preset::Memory {
-        let rows = cache::load_rows_for_preset(
-            &conn,
-            preset,
-            resolved_run.as_deref(),
-            None,
-            thread.as_deref(),
-            false,
-            250_000,
-        )?;
-        memory_findings_from_rows(rows, target.as_deref(), limit, budget / limit.max(1).max(2))
-    } else if uses_event_aggregation(preset) {
-        let rows = cache::load_rows_for_preset(
-            &conn,
-            preset,
-            resolved_run.as_deref(),
-            None,
-            thread.as_deref(),
-            false,
-            250_000,
-        )?;
-        event_findings_from_rows(preset, rows, limit, budget / limit.max(1).max(2))
-    } else if preset == Preset::CpuCounters {
-        let mut rows = cache::load_rows_for_preset(
-            &conn,
-            preset,
-            resolved_run.as_deref(),
-            target.as_deref(),
-            thread.as_deref(),
-            hide_system,
-            500_000,
-        )?;
-        rows.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then(a.row_index.cmp(&b.row_index))
-        });
-        rows.truncate(limit);
-        findings_from_rows(preset, &trace, rows, budget / limit.max(1).max(2))
-    } else {
-        let target_filter = if preset == Preset::Memory || preset == Preset::Health {
-            None
-        } else {
-            target.as_deref()
-        };
-        let rows = cache::load_top_rows(
-            &conn,
-            preset,
-            resolved_run.as_deref(),
-            target_filter,
-            thread.as_deref(),
-            hide_system,
-            limit,
-        )?;
-        findings_from_rows(preset, &trace, rows, budget / limit.max(1).max(2))
-    };
+    let excerpt_budget = budget / limit.max(1).max(2);
+    let findings = findings_for_preset(
+        &conn,
+        &trace,
+        preset,
+        resolved_run.as_deref(),
+        target.as_deref(),
+        thread.as_deref(),
+        hide_system,
+        limit,
+        excerpt_budget,
+    )?;
     let indexed_rows = cache::row_count_scoped(&conn, Some(preset), resolved_run.as_deref())?;
     let empty = findings.is_empty();
     let note = if empty && indexed_rows == 0 {
@@ -763,32 +770,27 @@ pub fn drill(
 
     let row = cache::row_by_evidence(&conn, &evidence)?;
     let (focus, nearby_evidence) = if let Some(row) = row {
-        let aggregate_focus = if uses_event_aggregation(effective_preset) {
-            event_descriptor(effective_preset, &row).and_then(|desc| {
-                let run = evidence.split(':').nth(1);
-                let rows = cache::load_rows_for_preset(
-                    &conn,
-                    effective_preset,
-                    run,
-                    None,
-                    None,
-                    false,
-                    250_000,
-                )
-                .ok()?;
-                let aggs = sorted_event_aggs(
-                    effective_preset,
-                    event_aggs_from_rows(effective_preset, rows),
-                );
-                aggs.iter()
-                    .position(|agg| agg.key == desc.key)
-                    .map(|index| {
-                        event_agg_finding(effective_preset, index, &aggs[index], budget / 2)
-                    })
-            })
-        } else {
-            None
-        };
+        let run = evidence.split(':').nth(1);
+        let target = (effective_preset == Preset::Memory)
+            .then(|| cache::get_meta(&conn, "target_name").ok().flatten())
+            .flatten();
+        let aggregate_focus = findings_for_preset(
+            &conn,
+            &trace,
+            effective_preset,
+            run,
+            target.as_deref(),
+            None,
+            true,
+            100,
+            budget / 2,
+        )
+        .ok()
+        .and_then(|findings| {
+            findings
+                .into_iter()
+                .find(|finding| finding.evidence == evidence)
+        });
         let focus = aggregate_focus
             .unwrap_or_else(|| finding_from_row(effective_preset, &trace, &row, 1, budget / 2));
         let nearby = cache::neighboring_rows(&conn, &row, depth)?
@@ -1094,20 +1096,20 @@ fn export_schemas_parallel(
     schemas: Vec<SchemaRef>,
     limit_rows_per_table: usize,
 ) -> Vec<SchemaExportResult> {
-    let jobs = export_jobs().max(1);
-    let mut out = Vec::with_capacity(schemas.len());
-    let mut pending = schemas.into_iter();
+    let jobs = export_jobs().max(1).min(schemas.len().max(1));
+    let queue = Arc::new(Mutex::new(VecDeque::from(schemas)));
 
-    loop {
-        let chunk = pending.by_ref().take(jobs).collect::<Vec<_>>();
-        if chunk.is_empty() {
-            break;
-        }
-        let handles = chunk
-            .into_iter()
-            .map(|schema| {
-                let trace = trace.to_path_buf();
-                thread::spawn(move || {
+    let handles = (0..jobs)
+        .map(|_| {
+            let trace = trace.to_path_buf();
+            let queue = Arc::clone(&queue);
+            thread::spawn(move || {
+                let mut out = Vec::new();
+                loop {
+                    let schema = queue.lock().ok().and_then(|mut queue| queue.pop_front());
+                    let Some(schema) = schema else {
+                        break;
+                    };
                     let result =
                         xctrace::export_xpath(&trace, &schema.suggested_xpath).and_then(|xml| {
                             let rows = parse_rows(
@@ -1116,28 +1118,24 @@ fn export_schemas_parallel(
                             )?;
                             Ok((xml, rows))
                         });
-                    (schema, result)
-                })
+                    out.push((schema, result));
+                }
+                out
             })
-            .collect::<Vec<_>>();
-        for handle in handles {
-            match handle.join() {
-                Ok(result) => out.push(result),
-                Err(_) => out.push((
-                    SchemaRef {
-                        run: "?".to_string(),
-                        table_index: 0,
-                        schema_name: "unknown".to_string(),
-                        name: None,
-                        documentation: None,
-                        suggested_xpath: String::new(),
-                    },
-                    Err(anyhow::anyhow!("xctrace export worker panicked")),
-                )),
-            }
+        })
+        .collect::<Vec<_>>();
+
+    let mut out = Vec::new();
+    for handle in handles {
+        if let Ok(mut results) = handle.join() {
+            out.append(&mut results);
         }
     }
-
+    out.sort_by(|(left, _), (right, _)| {
+        left.run
+            .cmp(&right.run)
+            .then(left.table_index.cmp(&right.table_index))
+    });
     out
 }
 
@@ -2622,23 +2620,28 @@ fn memory_stats_finding(row: &IndexedRow, index: usize, excerpt_budget: usize) -
         &["persistent-bytes", "resident-size", "dirty-size"],
     )
     .unwrap_or(0.0);
+    let transient =
+        numeric_attr(&row.flat_text, &["transient-bytes", "total-bytes"]).unwrap_or(0.0);
+    let title = first_attr(&row.flat_text, &["category", "name", "type"]).unwrap_or_else(|| {
+        row.symbol_hint
+            .clone()
+            .unwrap_or_else(|| row.schema_name.clone())
+    });
+    let mut excerpt = memory_excerpt(&row.flat_text);
+    let category_prefix = format!("cat={title}");
+    if let Some(rest) = excerpt.strip_prefix(&category_prefix) {
+        excerpt = rest.trim_start().to_string();
+    }
     Finding {
         id: format!("memory.hotspot.{index}"),
-        severity: if live >= 512.0 * 1024.0 * 1024.0 {
+        severity: if live >= 512.0 * 1024.0 * 1024.0 || transient >= 1024.0 * 1024.0 * 1024.0 {
             "high"
-        } else if live >= 64.0 * 1024.0 * 1024.0 {
+        } else if live >= 64.0 * 1024.0 * 1024.0 || transient >= 256.0 * 1024.0 * 1024.0 {
             "medium"
         } else {
             "low"
         },
-        title: output::truncate_chars(
-            &first_attr(&row.flat_text, &["category", "name", "type"]).unwrap_or_else(|| {
-                row.symbol_hint
-                    .clone()
-                    .unwrap_or_else(|| row.schema_name.clone())
-            }),
-            96,
-        ),
+        title: output::truncate_chars(&title, 96),
         symbol: None,
         module: None,
         thread: row.thread_hint.as_deref().map(compact_thread_display),
@@ -2647,7 +2650,7 @@ fn memory_stats_finding(row: &IndexedRow, index: usize, excerpt_budget: usize) -
         time_ms_hint: None,
         schema: row.schema_name.clone(),
         evidence: row.evidence_id.clone(),
-        excerpt: output::truncate_chars(&memory_excerpt(&row.flat_text), excerpt_budget.max(96)),
+        excerpt: output::truncate_chars(&excerpt, excerpt_budget.max(96)),
         next: String::new(),
     }
 }
@@ -2666,9 +2669,13 @@ fn memory_alloc_finding(
     };
     Finding {
         id: format!("memory.hotspot.{index}"),
-        severity: if agg.live_bytes >= 512.0 * 1024.0 * 1024.0 {
+        severity: if agg.live_bytes >= 512.0 * 1024.0 * 1024.0
+            || agg.total_bytes >= 1024.0 * 1024.0 * 1024.0
+        {
             "high"
-        } else if agg.live_bytes >= 64.0 * 1024.0 * 1024.0 {
+        } else if agg.live_bytes >= 64.0 * 1024.0 * 1024.0
+            || agg.total_bytes >= 256.0 * 1024.0 * 1024.0
+        {
             "medium"
         } else {
             "low"
@@ -2684,22 +2691,12 @@ fn memory_alloc_finding(
         evidence: agg.first_evidence.clone(),
         excerpt: output::truncate_chars(
             &format!(
-                "live={} total={} n={} live-n={} cat={}{}{}",
+                "live={} total={} n={} live-n={} cat={}",
                 format_bytes_compact(agg.live_bytes),
                 format_bytes_compact(agg.total_bytes),
                 agg.count,
                 agg.live_count,
                 memory_categories(agg),
-                if known_caller {
-                    format!(" caller={}", output::truncate_chars(&agg.caller, 48))
-                } else {
-                    String::new()
-                },
-                if agg.library.is_empty() {
-                    String::new()
-                } else {
-                    format!(" lib={}", output::truncate_chars(&agg.library, 40))
-                }
             ),
             excerpt_budget.max(96),
         ),
@@ -4709,14 +4706,27 @@ fn resolve_finding_id(conn: &Connection, preset: Preset, trace: &Path, id: &str)
         .next()
         .and_then(|value| value.parse::<usize>().ok())
         .context("finding ID must look like cpu.hotspot.1 or use ev:... evidence directly")?;
-    let rows = cache::load_top_rows(conn, preset, None, None, None, true, suffix)?;
-    let row = rows.get(suffix.saturating_sub(1)).with_context(|| {
+    let target = (preset == Preset::Memory)
+        .then(|| cache::get_meta(conn, "target_name").ok().flatten())
+        .flatten();
+    let findings = findings_for_preset(
+        conn,
+        trace,
+        preset,
+        None,
+        target.as_deref(),
+        None,
+        true,
+        suffix,
+        160,
+    )?;
+    let finding = findings.get(suffix.saturating_sub(1)).with_context(|| {
         format!(
             "finding not found: {id}; try aitrace summary {}",
             shell_quote(trace)
         )
     })?;
-    Ok(row.evidence_id.clone())
+    Ok(finding.evidence.clone())
 }
 
 fn interpretation_hints(finding: &Finding) -> Vec<String> {
@@ -5687,8 +5697,11 @@ fn memory_excerpt(text: &str) -> String {
     if let Some(bytes) = numeric_attr(text, &["transient-bytes"]) {
         parts.push(format!("trans={}", format_bytes(bytes)));
     }
-    if let Some(count) = numeric_attr(text, &["count-persistent", "count-total", "count-events"]) {
-        parts.push(format!("count={}", format_count(count)));
+    if let Some(count) = numeric_attr(text, &["count-events", "count-total"]) {
+        parts.push(format!("n={}", format_count(count)));
+    }
+    if let Some(count) = numeric_attr(text, &["count-persistent"]) {
+        parts.push(format!("live-n={}", format_count(count)));
     }
     if let Some(caller) = attr_value(text, "responsible-caller") {
         parts.push(format!("caller={}", output::truncate_chars(&caller, 72)));

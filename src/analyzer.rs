@@ -301,8 +301,7 @@ pub fn index(
     limit_rows_per_table: usize,
 ) -> Result<()> {
     validate_trace(&trace)?;
-    let xctrace_version = xctrace::xctrace_version().unwrap_or_else(|_| "unknown".to_string());
-    let cache_info = cache::db_path_for(&trace, &xctrace_version)?;
+    let cache_info = cache::db_path_for(&trace, "")?;
     let db_path = PathBuf::from(&cache_info.db_path);
     let conn = cache::open_db(&db_path)?;
 
@@ -1313,8 +1312,7 @@ fn ensure_index_for(
     run_filter: Option<&str>,
 ) -> Result<(Connection, cache::CacheInfo, Option<String>)> {
     validate_trace(trace)?;
-    let xctrace_version = xctrace::xctrace_version().unwrap_or_else(|_| "unknown".to_string());
-    let cache_info = cache::db_path_for(trace, &xctrace_version)?;
+    let cache_info = cache::db_path_for(trace, "")?;
     let db_path = PathBuf::from(&cache_info.db_path);
     let conn = cache::open_db(&db_path)?;
     let mut toc_for_build = None;

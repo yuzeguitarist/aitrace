@@ -733,7 +733,34 @@ pub fn drill(
 
     let row = cache::row_by_evidence(&conn, &evidence)?;
     let (focus, nearby_evidence) = if let Some(row) = row {
-        let focus = finding_from_row(effective_preset, &trace, &row, 1, budget / 2);
+        let aggregate_focus = if uses_event_aggregation(effective_preset) {
+            event_descriptor(effective_preset, &row).and_then(|desc| {
+                let run = evidence.split(':').nth(1);
+                let rows = cache::load_rows_for_preset(
+                    &conn,
+                    effective_preset,
+                    run,
+                    None,
+                    None,
+                    false,
+                    250_000,
+                )
+                .ok()?;
+                let aggs = sorted_event_aggs(
+                    effective_preset,
+                    event_aggs_from_rows(effective_preset, rows),
+                );
+                aggs.iter()
+                    .position(|agg| agg.key == desc.key)
+                    .map(|index| {
+                        event_agg_finding(effective_preset, index, &aggs[index], budget / 2)
+                    })
+            })
+        } else {
+            None
+        };
+        let focus = aggregate_focus
+            .unwrap_or_else(|| finding_from_row(effective_preset, &trace, &row, 1, budget / 2));
         let nearby = cache::neighboring_rows(&conn, &row, depth)?
             .into_iter()
             .map(|row| RowExcerpt {
@@ -2644,6 +2671,7 @@ fn uses_event_aggregation(preset: Preset) -> bool {
 
 #[derive(Debug, Clone)]
 struct EventAgg {
+    key: String,
     title: String,
     detail: String,
     module: Option<String>,
@@ -2653,6 +2681,8 @@ struct EventAgg {
     count: usize,
     error_count: usize,
     bytes: f64,
+    weighted_ms_total: f64,
+    weight_total: f64,
     first_evidence: String,
     first_schema: String,
     representative: String,
@@ -2665,20 +2695,31 @@ struct EventDescriptor {
     module: Option<String>,
 }
 
-fn event_findings_from_rows(
-    preset: Preset,
-    rows: Vec<IndexedRow>,
-    limit: usize,
-    excerpt_budget: usize,
-) -> Vec<Finding> {
+fn gpu_overview_duration_schema(schema: &str) -> bool {
+    schema.contains("duration-metric") || schema.contains("interval-metric")
+}
+
+fn event_aggs_from_rows(preset: Preset, rows: Vec<IndexedRow>) -> HashMap<String, EventAgg> {
     let mut aggs = HashMap::<String, EventAgg>::new();
     for row in rows {
         let Some(desc) = event_descriptor(preset, &row) else {
             continue;
         };
-        let ms = row.time_ms_hint.unwrap_or(0.0);
+        let gpu_overview =
+            preset == Preset::Gpu && row.schema_name.starts_with("metal-perf-overview-");
+        let ms = if gpu_overview {
+            if gpu_overview_duration_schema(&row.schema_name) {
+                numeric_attr(&row.flat_text, &["value-in-ms", "metric-value"]).unwrap_or(0.0)
+            } else {
+                numeric_attr(&row.flat_text, &["metric-value"]).unwrap_or(0.0)
+            }
+        } else {
+            row.time_ms_hint.unwrap_or(0.0)
+        };
         let is_error = row_is_error(preset, &row.flat_text);
-        let entry = aggs.entry(desc.key).or_insert_with(|| EventAgg {
+        let key = desc.key.clone();
+        let entry = aggs.entry(key.clone()).or_insert_with(|| EventAgg {
+            key,
             title: desc.title,
             detail: desc.detail,
             module: desc.module.or_else(|| row.module_hint.clone()),
@@ -2688,63 +2729,110 @@ fn event_findings_from_rows(
             count: 0,
             error_count: 0,
             bytes: 0.0,
+            weighted_ms_total: 0.0,
+            weight_total: 0.0,
             first_evidence: row.evidence_id.clone(),
             first_schema: row.schema_name.clone(),
             representative: row.flat_text.clone(),
         });
-        entry.total_ms += ms;
+        let overview_duration = gpu_overview && gpu_overview_duration_schema(&row.schema_name);
+        let primary_variant = !overview_duration
+            || numeric_attr(&row.flat_text, &["metric-variant"])
+                .map(|variant| variant == 0.0)
+                .unwrap_or(true);
+        let frame_count = numeric_attr(&row.flat_text, &["number-of-frames"]).unwrap_or(0.0);
         entry.max_ms = entry.max_ms.max(ms);
-        entry.count += 1;
-        entry.error_count += usize::from(is_error);
-        entry.bytes += if preset == Preset::Network {
-            ["bytes-in", "bytes-out", "rx-bytes", "tx-bytes"]
-                .iter()
-                .map(|key| numeric_attr(&row.flat_text, &[*key]).unwrap_or(0.0))
-                .sum()
-        } else {
-            numeric_attr(
-                &row.flat_text,
-                &[
-                    "bytes",
-                    "byte-count",
-                    "fetch-count",
-                    "allocated-size",
-                    "size-in-bytes",
-                ],
-            )
-            .unwrap_or(0.0)
-        };
+        if primary_variant {
+            entry.total_ms += ms;
+            entry.count += 1;
+            entry.error_count += usize::from(is_error);
+            if overview_duration {
+                entry.weighted_ms_total += ms * frame_count;
+                entry.weight_total += frame_count;
+            }
+            entry.bytes += if gpu_overview {
+                frame_count
+            } else if preset == Preset::Network {
+                ["bytes-in", "bytes-out", "rx-bytes", "tx-bytes"]
+                    .iter()
+                    .map(|key| numeric_attr(&row.flat_text, &[*key]).unwrap_or(0.0))
+                    .sum()
+            } else {
+                numeric_attr(
+                    &row.flat_text,
+                    &[
+                        "bytes",
+                        "byte-count",
+                        "fetch-count",
+                        "allocated-size",
+                        "size-in-bytes",
+                    ],
+                )
+                .unwrap_or(0.0)
+            };
+        }
     }
 
+    aggs
+}
+
+fn sorted_event_aggs(preset: Preset, aggs: HashMap<String, EventAgg>) -> Vec<EventAgg> {
     let mut rows = aggs.into_values().collect::<Vec<_>>();
     rows.sort_by(|a, b| {
         event_agg_score(preset, b)
             .total_cmp(&event_agg_score(preset, a))
             .then(b.count.cmp(&a.count))
+            .then(a.key.cmp(&b.key))
     });
-    rows.into_iter()
+    rows
+}
+
+fn event_agg_finding(
+    preset: Preset,
+    index: usize,
+    agg: &EventAgg,
+    excerpt_budget: usize,
+) -> Finding {
+    let score = event_agg_score(preset, agg);
+    let excerpt = output::truncate_chars(&event_excerpt(preset, agg), excerpt_budget.max(96));
+    Finding {
+        id: format!("{}.hotspot.{}", preset.as_str(), index + 1),
+        severity: event_severity(preset, agg),
+        title: output::truncate_chars(&agg.title, 96),
+        symbol: None,
+        module: agg.module.clone(),
+        thread: agg.thread.clone(),
+        score: round1(score),
+        percent_hint: None,
+        time_ms_hint: (agg.total_ms > 0.0
+            && (preset != Preset::Gpu
+                || !agg.first_schema.starts_with("metal-perf-overview-")
+                || gpu_overview_duration_schema(&agg.first_schema)))
+        .then(|| {
+            if preset == Preset::Gpu && gpu_overview_duration_schema(&agg.first_schema) {
+                round2(agg.max_ms)
+            } else {
+                round2(agg.total_ms)
+            }
+        }),
+        schema: agg.first_schema.clone(),
+        evidence: agg.first_evidence.clone(),
+        excerpt,
+        next: String::new(),
+    }
+}
+
+fn event_findings_from_rows(
+    preset: Preset,
+    rows: Vec<IndexedRow>,
+    limit: usize,
+    excerpt_budget: usize,
+) -> Vec<Finding> {
+    sorted_event_aggs(preset, event_aggs_from_rows(preset, rows))
+        .into_iter()
         .take(limit)
         .enumerate()
-        .map(|(index, agg)| {
-            let score = event_agg_score(preset, &agg);
-            let excerpt =
-                output::truncate_chars(&event_excerpt(preset, &agg), excerpt_budget.max(96));
-            Finding {
-                id: format!("{}.hotspot.{}", preset.as_str(), index + 1),
-                severity: event_severity(preset, &agg),
-                title: output::truncate_chars(&agg.title, 96),
-                symbol: None,
-                module: agg.module,
-                thread: agg.thread,
-                score: round1(score),
-                percent_hint: None,
-                time_ms_hint: (agg.total_ms > 0.0).then(|| round2(agg.total_ms)),
-                schema: agg.first_schema,
-                evidence: agg.first_evidence,
-                excerpt,
-                next: String::new(),
-            }
-        })
+        .map(|(index, agg)| event_agg_finding(preset, index, &agg, excerpt_budget))
         .collect()
 }
 
@@ -2847,6 +2935,31 @@ fn event_descriptor(preset: Preset, row: &IndexedRow) -> Option<EventDescriptor>
         }
         Preset::Gpu => {
             let schema = row.schema_name.to_ascii_lowercase();
+            if schema.starts_with("metal-perf-overview-") {
+                let metric = first_attr(&row.flat_text, &["name", "label"])
+                    .unwrap_or_else(|| row.schema_name.clone());
+                let process = first_attr(&row.flat_text, &["process-name", "process"]);
+                return Some(EventDescriptor {
+                    key: format!(
+                        "{}|{}|{}",
+                        row.schema_name,
+                        metric,
+                        process.as_deref().unwrap_or("")
+                    ),
+                    title: metric.clone(),
+                    detail: format!("metric={metric}"),
+                    module: process,
+                });
+            }
+            if schema == "metal-command-buffer-completed" {
+                let process = process_hint(&row.flat_text);
+                return Some(EventDescriptor {
+                    key: format!("{}|{}", row.schema_name, process.as_deref().unwrap_or("")),
+                    title: "GPU command buffers".to_string(),
+                    detail: "kind=command-buffers".to_string(),
+                    module: process,
+                });
+            }
             if schema.contains("current-allocated-size") || schema.contains("resource-allocations")
             {
                 return None;
@@ -2955,6 +3068,20 @@ fn row_is_error(preset: Preset, text: &str) -> bool {
     false
 }
 
+fn gpu_overview_avg_ms(agg: &EventAgg) -> f64 {
+    if agg.weight_total > 0.0 {
+        agg.weighted_ms_total / agg.weight_total
+    } else if agg.count > 0 {
+        agg.total_ms / agg.count as f64
+    } else {
+        0.0
+    }
+}
+
+fn gpu_overview_additive_metric(agg: &EventAgg) -> bool {
+    agg.detail.to_ascii_lowercase().contains("skipped frames")
+}
+
 fn event_agg_score(preset: Preset, agg: &EventAgg) -> f64 {
     match preset {
         Preset::Oslog => {
@@ -2983,6 +3110,20 @@ fn event_agg_score(preset: Preset, agg: &EventAgg) -> f64 {
                 + agg.bytes / 1_048_576.0
         }
         Preset::Data => agg.total_ms * 100.0 + agg.max_ms * 20.0 + agg.count as f64,
+        Preset::Gpu if agg.first_schema.starts_with("metal-perf-overview-") => {
+            if gpu_overview_duration_schema(&agg.first_schema) {
+                gpu_overview_avg_ms(agg) * 100.0 + agg.max_ms * 50.0 + agg.count as f64 * 0.1
+            } else if gpu_overview_additive_metric(agg) {
+                agg.total_ms * 10.0 + agg.max_ms * 2.0 + agg.count as f64 * 0.1
+            } else {
+                let avg = if agg.count > 0 {
+                    agg.total_ms / agg.count as f64
+                } else {
+                    0.0
+                };
+                avg * 2.0 + agg.max_ms + agg.count as f64 * 0.1
+            }
+        }
         Preset::Gpu => agg.total_ms * 100.0 + agg.max_ms * 10.0 + agg.count as f64,
         Preset::Network => {
             let base = agg.bytes / 1024.0 + agg.count as f64 * 2.0;
@@ -3009,6 +3150,57 @@ fn event_severity(preset: Preset, agg: &EventAgg) -> &'static str {
             _ => "low",
         };
     }
+    if preset == Preset::Gpu
+        && agg.first_schema.starts_with("metal-perf-overview-")
+        && gpu_overview_duration_schema(&agg.first_schema)
+    {
+        let metric = agg.detail.to_ascii_lowercase();
+        let peak = agg.max_ms;
+        if metric.contains("present lateness") || metric.contains("gpu active") {
+            return if peak >= 16.7 {
+                "high"
+            } else if peak >= 4.0 {
+                "medium"
+            } else {
+                "low"
+            };
+        }
+        if metric.contains("frame interval") || metric.contains("begin to display") {
+            return if peak >= 33.0 {
+                "high"
+            } else if peak >= 20.0 {
+                "medium"
+            } else {
+                "low"
+            };
+        }
+        return "low";
+    }
+    if preset == Preset::Gpu
+        && agg.first_schema.starts_with("metal-perf-overview-")
+        && !gpu_overview_duration_schema(&agg.first_schema)
+    {
+        let metric = agg.detail.to_ascii_lowercase();
+        if metric.contains("skipped frames") {
+            return if agg.max_ms >= 30.0 {
+                "high"
+            } else if agg.max_ms >= 1.0 {
+                "medium"
+            } else {
+                "low"
+            };
+        }
+        if metric.contains("gpu usage") {
+            return if agg.max_ms >= 80.0 {
+                "high"
+            } else if agg.max_ms >= 30.0 {
+                "medium"
+            } else {
+                "low"
+            };
+        }
+        return "low";
+    }
     if agg.max_ms >= 100.0 || agg.total_ms >= 500.0 {
         "high"
     } else if agg.max_ms >= 10.0 || agg.total_ms >= 20.0 || agg.error_count >= 50 {
@@ -3028,7 +3220,41 @@ fn event_excerpt(preset: Preset, agg: &EventAgg) -> String {
             output::truncate_chars(&msg, 90)
         );
     }
-    let mut out = if preset == Preset::Network {
+    let mut out = if preset == Preset::Gpu && agg.first_schema == "metal-command-buffer-completed" {
+        format!("n={} {}", agg.count, agg.detail)
+    } else if preset == Preset::Gpu && agg.first_schema.starts_with("metal-perf-overview-") {
+        if gpu_overview_duration_schema(&agg.first_schema) {
+            format!(
+                "avg={} peak={} n={} frames={} {}",
+                format_duration_ms(gpu_overview_avg_ms(agg)),
+                format_duration_ms(agg.max_ms),
+                agg.count,
+                agg.bytes as u64,
+                agg.detail
+            )
+        } else if gpu_overview_additive_metric(agg) {
+            format!(
+                "sum={} peak={} n={} {}",
+                round2(agg.total_ms),
+                round2(agg.max_ms),
+                agg.count,
+                agg.detail
+            )
+        } else {
+            let avg = if agg.count > 0 {
+                agg.total_ms / agg.count as f64
+            } else {
+                0.0
+            };
+            format!(
+                "avg={} peak={} n={} {}",
+                round2(avg),
+                round2(agg.max_ms),
+                agg.count,
+                agg.detail
+            )
+        }
+    } else if preset == Preset::Network {
         format!("n={} {}", agg.count, agg.detail)
     } else {
         format!(
@@ -3042,7 +3268,10 @@ fn event_excerpt(preset: Preset, agg: &EventAgg) -> String {
     if agg.error_count > 0 {
         out.push_str(&format!(" err={}", agg.error_count));
     }
-    if agg.bytes > 0.0 {
+    let overview_frames = preset == Preset::Gpu
+        && agg.first_schema.starts_with("metal-perf-overview-")
+        && gpu_overview_duration_schema(&agg.first_schema);
+    if agg.bytes > 0.0 && !overview_frames {
         out.push_str(&format!(" bytes={}", format_bytes_compact(agg.bytes)));
     }
     out
@@ -6397,6 +6626,42 @@ mod tests {
             &row,
             "ExampleEmbeddingPipeline.embeddingCache"
         ));
+    }
+
+    #[test]
+    fn gpu_overview_duration_variants_are_aggregated_as_statistics() {
+        let row = |variant: u32, value: f64, evidence: &str| {
+            IndexedRow {
+            evidence_id: evidence.to_string(),
+            preset: "gpu".to_string(),
+            run: "1".to_string(),
+            table_index: 12,
+            schema_name: "metal-perf-overview-layer-duration-metric".to_string(),
+            row_index: 1,
+            symbol_hint: None,
+            module_hint: Some("MetalGameProbe".to_string()),
+            thread_hint: None,
+            score: 1.0,
+            percent_hint: None,
+            time_ms_hint: Some(14.17),
+            flat_text: format!(
+                "start=00:02 duration=1.00 s value-in-ms={value:.4} number-of-frames=2 metric=6 metric-variant={variant} name=Client Present Lateness process-name=MetalGameProbe"
+            ),
+        }
+        };
+        let rows = vec![
+            row(0, 8.0, "g:1:12:1"),
+            row(1, 2.0, "g:1:12:2"),
+            row(2, 14.0, "g:1:12:3"),
+            row(3, 6.0, "g:1:12:4"),
+        ];
+        let findings = event_findings_from_rows(Preset::Gpu, rows, 5, 200);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].evidence, "g:1:12:1");
+        assert!(findings[0].excerpt.contains("avg=8ms"));
+        assert!(findings[0].excerpt.contains("peak=14ms"));
+        assert!(findings[0].excerpt.contains("n=1"));
+        assert!(findings[0].excerpt.contains("frames=2"));
     }
 
     #[test]

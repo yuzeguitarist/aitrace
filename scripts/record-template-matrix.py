@@ -26,6 +26,7 @@ COREDATA_PROBE = FIXTURES / "CoreDataProbe"
 COREAI_PROBE = FIXTURES / "CoreAIProbe"
 COREAI_MODELC = FIXTURES / "CoreAIProbe.mlmodelc"
 FOUNDATION_PROBE = FIXTURES / "FoundationModelsProbe"
+METAL_GAME_PROBE = FIXTURES / "MetalGameProbe"
 AITRACE = ROOT / "target" / "debug" / "aitrace"
 
 TEMPLATES = [
@@ -155,6 +156,18 @@ def main() -> None:
             "-swift-version",
             "5",
             "-o",
+            str(METAL_GAME_PROBE),
+            str(FIXTURES / "MetalGameProbe.swift"),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "swiftc",
+            "-O",
+            "-swift-version",
+            "5",
+            "-o",
             str(FOUNDATION_PROBE),
             str(FIXTURES / "FoundationModelsProbe.swift"),
         ],
@@ -172,7 +185,7 @@ def main() -> None:
         check=True,
         stdout=subprocess.DEVNULL,
     )
-    for binary in [PROBE, UI_BINARY, AUDIO_PROBE, COREDATA_PROBE, COREAI_PROBE, FOUNDATION_PROBE]:
+    for binary in [PROBE, UI_BINARY, AUDIO_PROBE, COREDATA_PROBE, COREAI_PROBE, FOUNDATION_PROBE, METAL_GAME_PROBE]:
         subprocess.run(
             [
                 "codesign",
@@ -211,7 +224,7 @@ def main() -> None:
         for template in TEMPLATES
         if not requested or template.lower() in requested or slug(template) in requested
     ]
-    ui_templates = {"Animation Hitches", "App Launch", "Game Performance Overview", "SwiftUI"}
+    ui_templates = {"Animation Hitches", "App Launch", "SwiftUI"}
 
     report = []
     for template in templates:
@@ -242,11 +255,15 @@ def main() -> None:
             probe = COREAI_PROBE
         elif template == "Foundation Models":
             probe = FOUNDATION_PROBE
+        elif template == "Game Performance Overview":
+            probe = METAL_GAME_PROBE
         elif template in ui_templates:
             probe = UI_PROBE
         else:
             probe = PROBE
         cmd[cmd.index(str(PROBE))] = str(probe)
+        if template == "Game Performance Overview":
+            cmd[cmd.index("2s")] = "4s"
         if template == "Core AI" and COREAI_MODELC.is_dir():
             cmd.extend([str(COREAI_MODELC), "gpu"])
         started = time.time()

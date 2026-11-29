@@ -53,4 +53,5 @@ fixtures/AudioProbe
 fixtures/CoreDataProbe
 fixtures/CoreAIProbe
 fixtures/FoundationModelsProbe
+fixtures/MetalGameProbe
 fixtures/CoreAIProbe.mlmodelc/

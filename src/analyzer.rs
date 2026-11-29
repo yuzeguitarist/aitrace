@@ -397,7 +397,11 @@ fn findings_for_preset(
     } else if uses_event_aggregation(preset) {
         let rows =
             cache::load_rows_for_preset(conn, preset, resolved_run, None, thread, false, 250_000)?;
-        event_findings_from_rows(preset, rows, limit, excerpt_budget)
+        if preset == Preset::Network {
+            network_findings_from_rows(rows, limit, excerpt_budget)
+        } else {
+            event_findings_from_rows(preset, rows, limit, excerpt_budget)
+        }
     } else if preset == Preset::CpuCounters {
         let mut rows = cache::load_rows_for_preset(
             conn,
@@ -3203,6 +3207,232 @@ fn event_findings_from_rows(
         .collect()
 }
 
+#[derive(Debug, Clone)]
+struct NetworkTaskInfo {
+    process: String,
+    host: String,
+    method: String,
+    path: String,
+    caller: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct NetworkAgg {
+    title: String,
+    process: String,
+    caller: Option<String>,
+    total_ms: f64,
+    max_ms: f64,
+    count: usize,
+    error_count: usize,
+    first_evidence: String,
+    schema: String,
+    state: Option<String>,
+}
+
+fn network_findings_from_rows(
+    rows: Vec<IndexedRow>,
+    limit: usize,
+    excerpt_budget: usize,
+) -> Vec<Finding> {
+    let mut tasks = HashMap::<String, NetworkTaskInfo>::new();
+    for row in &rows {
+        if row.schema_name != "com-apple-cfnetwork-task-intervals" {
+            continue;
+        }
+        let Some(uuid) = attr_value(&row.flat_text, "task-uuid") else {
+            continue;
+        };
+        tasks.insert(
+            uuid,
+            NetworkTaskInfo {
+                process: process_hint(&row.flat_text).unwrap_or_default(),
+                host: first_attr(&row.flat_text, &["host", "server-ip"]).unwrap_or_default(),
+                method: attr_value(&row.flat_text, "http-method")
+                    .unwrap_or_else(|| "HTTP".to_string()),
+                path: first_attr(&row.flat_text, &["http-path", "url"])
+                    .unwrap_or_else(|| "request".to_string()),
+                caller: app_frame_caller(row),
+            },
+        );
+    }
+
+    let mut transactions = HashMap::<String, NetworkAgg>::new();
+    let mut states = HashMap::<String, NetworkAgg>::new();
+    let mut saw_transaction_rows = false;
+    for row in &rows {
+        match row.schema_name.as_str() {
+            "com-apple-cfnetwork-transaction-intervals" => {
+                saw_transaction_rows = true;
+                let uuid = attr_value(&row.flat_text, "unique-task-id").unwrap_or_default();
+                let task = tasks.get(&uuid);
+                let status = attr_value(&row.flat_text, "http-status-code")
+                    .unwrap_or_else(|| "unknown".to_string());
+                let process = task
+                    .map(|task| task.process.clone())
+                    .filter(|process| !process.is_empty())
+                    .or_else(|| process_hint(&row.flat_text))
+                    .unwrap_or_default();
+                let method = task
+                    .map(|task| task.method.clone())
+                    .unwrap_or_else(|| "HTTP".to_string());
+                let path = task
+                    .map(|task| task.path.clone())
+                    .unwrap_or_else(|| "request".to_string());
+                let host = task.map(|task| task.host.clone()).unwrap_or_default();
+                let caller = task.and_then(|task| task.caller.clone());
+                let endpoint = if path.is_empty() || path == "request" {
+                    host.clone()
+                } else {
+                    path.clone()
+                };
+                let key = format!("{method}|{endpoint}|{status}|{process}|{host}");
+                let entry = transactions.entry(key).or_insert_with(|| NetworkAgg {
+                    title: output::truncate_chars(&format!("{method} {endpoint} {status}"), 96),
+                    process,
+                    caller,
+                    total_ms: 0.0,
+                    max_ms: 0.0,
+                    count: 0,
+                    error_count: 0,
+                    first_evidence: row.evidence_id.clone(),
+                    schema: row.schema_name.clone(),
+                    state: None,
+                });
+                let ms = row.time_ms_hint.unwrap_or(0.0);
+                entry.total_ms += ms;
+                entry.max_ms = entry.max_ms.max(ms);
+                entry.count += 1;
+                entry.error_count += usize::from(
+                    status
+                        .parse::<u16>()
+                        .map(|status| status >= 400)
+                        .unwrap_or(false),
+                );
+            }
+            "com-apple-cfnetwork-transaction-states" => {
+                let state =
+                    attr_value(&row.flat_text, "state").unwrap_or_else(|| "unknown".to_string());
+                let host = attr_value(&row.flat_text, "host").unwrap_or_default();
+                let process = process_hint(&row.flat_text).unwrap_or_default();
+                let key = format!("{state}|{host}|{process}");
+                let entry = states.entry(key).or_insert_with(|| NetworkAgg {
+                    title: if host.is_empty() {
+                        state.clone()
+                    } else {
+                        format!("{state} {host}")
+                    },
+                    process,
+                    caller: None,
+                    total_ms: 0.0,
+                    max_ms: 0.0,
+                    count: 0,
+                    error_count: 0,
+                    first_evidence: row.evidence_id.clone(),
+                    schema: row.schema_name.clone(),
+                    state: Some(state),
+                });
+                let ms = row.time_ms_hint.unwrap_or(0.0);
+                entry.total_ms += ms;
+                entry.max_ms = entry.max_ms.max(ms);
+                entry.count += 1;
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_transaction_rows {
+        return event_findings_from_rows(Preset::Network, rows, limit, excerpt_budget);
+    }
+
+    fn network_score(agg: &NetworkAgg) -> f64 {
+        let state_weight = match agg.state.as_deref().map(str::to_ascii_lowercase) {
+            Some(state) if state.contains("blocked") || state.contains("waiting") => 12.0,
+            Some(_) => 2.0,
+            None => 8.0,
+        };
+        agg.total_ms * state_weight
+            + agg.max_ms * 5.0
+            + agg.error_count as f64 * 50.0
+            + agg.count as f64
+    }
+
+    let mut aggs = transactions
+        .into_values()
+        .chain(states.into_values())
+        .collect::<Vec<_>>();
+    aggs.sort_by(|a, b| {
+        network_score(b)
+            .total_cmp(&network_score(a))
+            .then(b.count.cmp(&a.count))
+            .then(a.title.cmp(&b.title))
+    });
+    aggs.into_iter()
+        .take(limit)
+        .enumerate()
+        .map(|(index, agg)| {
+            let score = network_score(&agg);
+            let avg_ms = if agg.count > 0 {
+                agg.total_ms / agg.count as f64
+            } else {
+                0.0
+            };
+            let severity = if agg.error_count > 0 && agg.error_count * 2 >= agg.count {
+                "high"
+            } else if agg.error_count > 0
+                || (agg.state.is_none() && (avg_ms >= 100.0 || agg.max_ms >= 500.0))
+                || (agg
+                    .state
+                    .as_deref()
+                    .map(str::to_ascii_lowercase)
+                    .is_some_and(|state| {
+                        (state.contains("blocked") || state.contains("waiting"))
+                            && (agg.total_ms >= 100.0 || agg.max_ms >= 10.0)
+                    }))
+            {
+                "medium"
+            } else {
+                "low"
+            };
+            let detail = if agg.state.is_some() {
+                format!(
+                    "n={} total={} max={}",
+                    agg.count,
+                    format_duration_ms(agg.total_ms),
+                    format_duration_ms(agg.max_ms)
+                )
+            } else {
+                format!(
+                    "n={} avg={} max={}{}",
+                    agg.count,
+                    format_duration_ms(avg_ms),
+                    format_duration_ms(agg.max_ms),
+                    if agg.error_count > 0 {
+                        format!(" err={}", agg.error_count)
+                    } else {
+                        String::new()
+                    }
+                )
+            };
+            Finding {
+                id: format!("network.hotspot.{}", index + 1),
+                severity,
+                title: output::truncate_chars(&agg.title, 96),
+                symbol: agg.caller.clone(),
+                module: (!agg.process.is_empty()).then(|| agg.process.clone()),
+                thread: None,
+                score: round1(score),
+                percent_hint: None,
+                time_ms_hint: (agg.total_ms > 0.0).then(|| round2(agg.total_ms)),
+                schema: agg.schema.clone(),
+                evidence: agg.first_evidence.clone(),
+                excerpt: output::truncate_chars(&detail, excerpt_budget.max(96)),
+                next: String::new(),
+            }
+        })
+        .collect()
+}
+
 fn event_descriptor(preset: Preset, row: &IndexedRow) -> Option<EventDescriptor> {
     match preset {
         Preset::File => {
@@ -3938,6 +4168,32 @@ fn cpu_symbols_for_row(row: &IndexedRow) -> Vec<String> {
     }
 }
 
+fn next_non_frame_attr_offset(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut idx = 1usize;
+    while idx + 3 < bytes.len() {
+        if bytes[idx].is_ascii_whitespace() {
+            let mut key_end = idx + 1;
+            while key_end < bytes.len()
+                && (bytes[key_end].is_ascii_alphanumeric()
+                    || bytes[key_end] == b'-'
+                    || bytes[key_end] == b'_')
+            {
+                key_end += 1;
+            }
+            if key_end > idx + 1
+                && key_end < bytes.len()
+                && bytes[key_end] == b'='
+                && &bytes[idx + 1..key_end] != b"frame"
+            {
+                return Some(idx);
+            }
+        }
+        idx += 1;
+    }
+    None
+}
+
 fn stack_frame_candidates(text: &str) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
     for key in ["stack=", "backtrace="] {
@@ -3945,8 +4201,17 @@ fn stack_frame_candidates(text: &str) -> Vec<(String, Option<String>)> {
             continue;
         };
         let after = &text[pos + key.len()..];
-        let end = next_attr_offset(after).unwrap_or(after.len());
-        for frame in after[..end].split(" < ") {
+        let end = next_non_frame_attr_offset(after).unwrap_or(after.len());
+        let frames_text = &after[..end];
+        let split_frames: Vec<&str> = if frames_text.contains(" frame=") {
+            frames_text
+                .split(" frame=")
+                .map(|frame| frame.strip_prefix("frame=").unwrap_or(frame))
+                .collect()
+        } else {
+            frames_text.split(" < ").collect()
+        };
+        for frame in split_frames {
             let frame = frame.trim();
             let (frame, binary) = if frame.ends_with(']') {
                 frame

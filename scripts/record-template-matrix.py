@@ -285,8 +285,33 @@ def main() -> None:
             cmd[cmd.index("2.5")] = "12.5"
         if template == "Core AI" and COREAI_MODELC.is_dir():
             cmd.extend([str(COREAI_MODELC), "gpu"])
+        httpd = None
+        if template == "Network":
+            httpd = subprocess.Popen(
+                [
+                    "python3",
+                    "-m",
+                    "http.server",
+                    "49322",
+                    "--bind",
+                    "127.0.0.1",
+                    "--directory",
+                    str(FIXTURES),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            time.sleep(0.3)
         started = time.time()
-        rc, record_log = run(cmd, timeout=35)
+        try:
+            rc, record_log = run(cmd, timeout=35)
+        finally:
+            if httpd is not None:
+                httpd.terminate()
+                try:
+                    httpd.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    httpd.kill()
         elapsed = round(time.time() - started, 2)
         (OUT / f"{name}.record.log").write_text(record_log)
 

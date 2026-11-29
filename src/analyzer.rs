@@ -1105,7 +1105,7 @@ fn export_jobs() -> usize {
         .filter(|jobs| *jobs > 0)
         .unwrap_or_else(|| {
             thread::available_parallelism()
-                .map(|n| n.get().clamp(1, 3))
+                .map(|n| n.get().clamp(1, 4))
                 .unwrap_or(2)
         })
 }

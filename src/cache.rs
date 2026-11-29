@@ -121,7 +121,7 @@ pub fn db_path_for(trace: &Path, xctrace_version: &str) -> Result<CacheInfo> {
     })
 }
 
-fn trace_path_key(trace: &Path) -> String {
+pub fn trace_path_key(trace: &Path) -> String {
     let path = fs::canonicalize(trace).unwrap_or_else(|_| trace.to_path_buf());
     blake3::hash(path.to_string_lossy().as_bytes())
         .to_hex()
@@ -162,11 +162,18 @@ fn remove_stale_trace_dbs(dir: &Path, path_key: &str, current: &Path) {
         if !name.starts_with(&format!("{path_key}-")) || Some(name) == current_name {
             continue;
         }
-        if !(name.ends_with(".db") || name.ends_with(".db-wal") || name.ends_with(".db-shm")) {
+        if !(name.ends_with(".db")
+            || name.ends_with(".db-wal")
+            || name.ends_with(".db-shm")
+            || name.ends_with(".toc"))
+        {
             continue;
         }
         let is_current_sidecar = current_name.is_some_and(|current| {
-            name.strip_suffix("-wal") == Some(current) || name.strip_suffix("-shm") == Some(current)
+            let stem = current.strip_suffix(".db").unwrap_or(current);
+            name.strip_suffix("-wal") == Some(current)
+                || name.strip_suffix("-shm") == Some(current)
+                || name.strip_suffix(".toc") == Some(stem)
         });
         if !is_current_sidecar {
             let _ = fs::remove_file(entry.path());

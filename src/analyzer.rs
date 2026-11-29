@@ -462,8 +462,11 @@ pub fn summary(
         None | Some(Preset::Overview) => auto_preset_for_trace(&trace)?,
         Some(preset) => preset,
     };
+    let ts = std::time::Instant::now();
     let (conn, cache_info, resolved_run) =
         ensure_index_for(&trace, Some(preset), no_auto_index, run.as_deref())?;
+    prof_elapsed("ensure_index_for", ts);
+    let tf = std::time::Instant::now();
     let target = if preset == Preset::Memory {
         target.or_else(|| cache::get_meta(&conn, "target_name").ok().flatten())
     } else {
@@ -481,6 +484,7 @@ pub fn summary(
         limit,
         excerpt_budget,
     )?;
+    prof_elapsed("findings_for_preset", tf);
     let indexed_rows = cache::row_count_scoped(&conn, Some(preset), resolved_run.as_deref())?;
     let truncated_tables =
         cache::meta_entries_with_prefix(&conn, &format!("truncated:{}:", preset.as_str()))?
@@ -982,6 +986,16 @@ pub fn raw(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn prof_enabled() -> bool {
+    std::env::var_os("AITRACE_PROFILE").is_some()
+}
+
+fn prof_elapsed(label: &str, start: std::time::Instant) {
+    if prof_enabled() {
+        eprintln!("[prof] {label}: {:?}", start.elapsed());
+    }
+}
+
 fn build_index(
     trace: &Path,
     conn: &Connection,
@@ -997,12 +1011,15 @@ fn build_index(
         cache::clear_index(conn)?;
     }
 
+    let t_start = std::time::Instant::now();
+    let t0 = std::time::Instant::now();
     let toc = if let Some(toc) = toc_override {
         toc
     } else {
         let toc_xml = xctrace::export_toc(trace)?;
         toc::parse_toc(&toc_xml)?
     };
+    prof_elapsed("toc", t0);
     let resolved_run = resolve_run_filter(&toc, run_filter)?;
     let target_run = resolved_run
         .as_deref()
@@ -1065,11 +1082,13 @@ fn build_index(
         }
     }
 
+    let t1 = std::time::Instant::now();
     let exported = export_schemas_parallel(
         trace,
         unique_schemas.into_values().collect(),
         limit_rows_per_table,
     );
+    prof_elapsed("export_parallel", t1);
     let mut export_cache = HashMap::<String, (Vec<u8>, Vec<ParsedRow>, bool)>::new();
     for (schema, result) in exported {
         match result {
@@ -1083,6 +1102,7 @@ fn build_index(
         }
     }
 
+    let t2 = std::time::Instant::now();
     let mut incomplete_presets = Vec::<Preset>::new();
     for task in tasks {
         let Some((xml, rows, capped)) = export_cache.get(&task.schema.suggested_xpath) else {
@@ -1190,6 +1210,8 @@ fn build_index(
         }
         Ok(())
     })?;
+    prof_elapsed("insert_rows_total", t2);
+    prof_elapsed("build_index_total", t_start);
     let indexed_rows = cache::row_count(conn, None)?;
     Ok(IndexOutput {
         kind: "aitrace.index.v1",
@@ -1222,10 +1244,14 @@ fn export_schemas_parallel(
                     let Some(schema) = schema else {
                         break;
                     };
+                    let te = std::time::Instant::now();
                     let result =
                         xctrace::export_xpath(&trace, &schema.suggested_xpath).and_then(|xml| {
+                            prof_elapsed("xctrace_export_one", te);
+                            let tp = std::time::Instant::now();
                             let row_limit = row_limit_for_schema(&schema, limit_rows_per_table);
                             let rows = parse_rows(&xml, row_limit)?;
+                            prof_elapsed("parse_rows_one", tp);
                             let capped = export_xml_capped(&xml)
                                 || (rows.len() >= row_limit && count_row_tags(&xml) > rows.len());
                             Ok((xml, rows, capped))

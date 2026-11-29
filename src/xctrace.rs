@@ -61,8 +61,25 @@ pub fn xctrace_version() -> Result<String> {
 }
 
 pub fn export_toc(trace: &Path) -> Result<Vec<u8>> {
+    let t = std::time::Instant::now();
+    let cache_path = toc_cache_path(trace);
+    if let Some(path) = cache_path.as_ref() {
+        if let Ok(cached) = fs::read(path) {
+            if looks_like_xml(&cached, b"<trace-toc") {
+                if std::env::var_os("AITRACE_PROFILE").is_some() {
+                    eprintln!("[prof] export_toc cache hit: {:?}", t.elapsed());
+                }
+                return Ok(cached);
+            }
+        }
+    }
+    if std::env::var_os("AITRACE_PROFILE").is_some() {
+        eprintln!("[prof] export_toc cache MISS");
+    }
+
     let output = run_export_toc(trace)?;
     if output.status.success() || looks_like_xml(&output.stdout, b"<trace-toc") {
+        store_toc_cache(cache_path.as_deref(), &output.stdout);
         return Ok(output.stdout);
     }
 
@@ -70,6 +87,7 @@ pub fn export_toc(trace: &Path) -> Result<Vec<u8>> {
     let staged_trace = staged.path().join("input.trace");
     let retry = run_export_toc(&staged_trace)?;
     if retry.status.success() || looks_like_xml(&retry.stdout, b"<trace-toc") {
+        store_toc_cache(cache_path.as_deref(), &retry.stdout);
         return Ok(retry.stdout);
     }
 
@@ -83,6 +101,30 @@ pub fn export_toc(trace: &Path) -> Result<Vec<u8>> {
             )
         )
     );
+}
+
+fn toc_cache_path(trace: &Path) -> Option<PathBuf> {
+    if env::var_os("AITRACE_DISABLE_TOC_CACHE").is_some() {
+        return None;
+    }
+    let fingerprint = crate::cache::trace_fingerprint(trace, "").ok()?;
+    let path_key = crate::cache::trace_path_key(trace);
+    Some(crate::cache::cache_dir().join(format!("{path_key}-{fingerprint}.toc")))
+}
+
+fn store_toc_cache(path: Option<&Path>, xml: &[u8]) {
+    let Some(path) = path else { return };
+    if let Some(parent) = path.parent() {
+        if fs::create_dir_all(parent).is_ok() {
+            let tmp = parent.join(format!(
+                ".{}.tmp",
+                path.file_name().and_then(|n| n.to_str()).unwrap_or("toc")
+            ));
+            if fs::write(&tmp, xml).is_ok() {
+                let _ = fs::rename(&tmp, path);
+            }
+        }
+    }
 }
 
 fn run_export_toc(trace: &Path) -> Result<std::process::Output> {

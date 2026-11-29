@@ -4559,7 +4559,7 @@ fn finding_from_row(
     let excerpt = match preset {
         Preset::Animation => animation_excerpt(&row.flat_text),
         Preset::Cpu => format!("cpu={} {}", format_cpu_weight(score, unit), row.flat_text),
-        Preset::Health => health_excerpt(&row.flat_text),
+        Preset::Health | Preset::Diagnostics => health_excerpt(&row.flat_text),
         Preset::Memory => memory_excerpt(&row.flat_text),
         Preset::CpuCounters => counter_excerpt(&row.flat_text),
         Preset::Poi => poi_excerpt(&row.flat_text),
@@ -4667,7 +4667,15 @@ fn finding_from_row(
         thread: row.thread_hint.as_deref().map(compact_thread_display),
         score,
         percent_hint: row.percent_hint,
-        time_ms_hint: row.time_ms_hint,
+        time_ms_hint: if preset == Preset::Diagnostics
+            && row
+                .schema_name
+                .eq_ignore_ascii_case("device-thermal-state-intervals")
+        {
+            None
+        } else {
+            row.time_ms_hint
+        },
         schema: row.schema_name.clone(),
         evidence: row.evidence_id.clone(),
         excerpt: output::truncate_chars(&excerpt, excerpt_budget.max(96)),
@@ -4719,7 +4727,7 @@ fn severity_for_preset(preset: Preset, row: &IndexedRow, score: f64, unit: &str)
                 "low"
             }
         }
-        Preset::Health => {
+        Preset::Health | Preset::Diagnostics => {
             let text = row.flat_text.to_ascii_lowercase();
             if contains_any(
                 &text,
@@ -5056,7 +5064,9 @@ fn score_row_for_preset(
     match preset {
         Preset::Animation => animation_score(text, percent, time_ms).unwrap_or(base),
         Preset::Memory => memory_score(text).unwrap_or(base),
-        Preset::Health => health_score(text, percent, time_ms).unwrap_or(base),
+        Preset::Health | Preset::Diagnostics => {
+            health_score(text, percent, time_ms).unwrap_or(base)
+        }
         Preset::CpuCounters => counter_score(text).unwrap_or(base),
         Preset::ThreadState => time_ms.unwrap_or(base),
         Preset::Poi => signpost_score(schema_name, text).unwrap_or_else(|| time_ms.unwrap_or(base)),
@@ -5080,7 +5090,9 @@ fn symbol_hint_for_preset(preset: Preset, text: &str) -> Option<String> {
     match preset {
         Preset::Animation => animation_title_hint(text).or_else(|| symbol_hint(text)),
         Preset::Energy => process_hint(text).or_else(|| symbol_hint(text)),
-        Preset::Health => health_title_hint(text).or_else(|| symbol_hint(text)),
+        Preset::Health | Preset::Diagnostics => {
+            health_title_hint(text).or_else(|| symbol_hint(text))
+        }
         Preset::Memory => memory_title_hint(text).or_else(|| symbol_hint(text)),
         Preset::CpuCounters => counter_title_hint(text).or_else(|| symbol_hint(text)),
         Preset::Poi => poi_title_hint(text).or_else(|| symbol_hint(text)),
@@ -5698,6 +5710,9 @@ fn animation_title_hint(text: &str) -> Option<String> {
 }
 
 fn health_title_hint(text: &str) -> Option<String> {
+    if let Some(state) = attr_value(text, "thermal-state") {
+        return Some(format!("thermal {state}"));
+    }
     attr_value(text, "issue")
         .or_else(|| attr_value(text, "issue-type"))
         .or_else(|| attr_value(text, "diagnostic"))

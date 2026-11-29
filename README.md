@@ -34,10 +34,11 @@ aitrace summary Deck.trace --run latest
 aitrace diagnose Deck.trace --target Deck --repo .
 ```
 
-Then copy the `nx` command from the output. Usually it is a drill command such as:
+Then copy the `next` command block from the output. The first line assigns `TRACE`; the following drill command uses it:
 
 ```bash
-aitrace drill Deck.trace c:1:14:6 --budget 900
+TRACE=Deck.trace
+aitrace drill $TRACE c:1:14:6 --budget 1000
 ```
 
 Use `raw` only when exact nearby evidence is required:
@@ -66,34 +67,27 @@ When analyzing Apple Instruments `.trace` bundles:
 2. If the machine setup is unknown, run `aitrace doctor`.
 3. Start with `aitrace summary TRACE.trace --run latest`; it auto-selects the best view. Run `inspect` only if output is empty or you need another view.
 4. For CPU/performance analysis, run `aitrace diagnose TRACE.trace --target APP --repo .` after summary.
-5. Copy commands from `nx` exactly after expanding `$TRACE` to top-level `t`; evidence IDs in those commands are already concrete.
+5. Copy the whole `next` command block exactly, including its `TRACE=...` assignment; evidence IDs in those commands are already concrete.
 6. Evidence IDs such as `c:1:14:6` are opaque copyable tokens. Do not parse or invent them.
 7. Use `drill` for aggregated hotspot context. Use `raw` only when exact row/XML evidence is necessary.
 ```
 
 ## Compact output contract
 
-Compact AI output is the default. It is YAML-compatible but uses short keys, compact evidence IDs, repeated-field elimination, table compaction, and command placeholders.
+Compact AI output is the default. It is YAML-compatible, but uses compact evidence IDs, repeated-field elimination, self-describing pipe tables, and copyable command blocks. The compression is semantic: repeated values are stated once, while exact evidence remains available through `drill`/`raw`.
 
-Important keys are intentionally easy to infer:
+Important fields use readable names: `trace`, `template`, `preset`, `run`, `coverage`, `findings`, and `next`. Coverage is inline, for example:
 
-- `t`: trace path
-- `tp`: Instruments template name when known
-- `k`: output kind
-- `ev`: evidence ID
-- `nx`: next command
-- `f`: findings
-- `rca` / `top` / `main`: diagnosis sections
+```text
+coverage: rows=5423 shown=8 budget=1200 system_rows=hidden
+```
 
-Placeholders:
+Finding lists are pipe tables. Uniform values are hoisted into metadata lines such as `schema=time-profile` or `thread=main`; the header names the remaining columns (`severity|title|score|ms|evidence|detail`). Columns that merely duplicate another visible value are omitted, escaped pipes are written as `\|`, and `evidence` remains the exact opaque token for `drill`/`raw`.
 
-- `$TRACE` expands to top-level `t`
+Inspect schema tables use `run|tables|schema` (plus `name` when present). Repeated table indexes are compressed as comma lists/ranges such as `14,16-18`; no information is lost because every original index remains visible.
 
 Evidence IDs are positional and preset-coded: `c:1:14:6` means CPU preset, run 1, table 14, row 6. Treat them as opaque. Legacy IDs such as `ev:cpu:run1:table14:row6` remain accepted as input.
 
-Inspect schema tables use a pipe-separated compact table. The header is `r|i|s` (run, table indexes, schema) or `r|i|s|n` when display names exist. Repeated table indexes are compressed as comma lists/ranges such as `14,16-18`; no information is lost because every original index remains visible.
-
-Finding lists use the same self-describing pipe-table style. The first line may carry uniform metadata such as `sch=time-profile`; the header then names each remaining column (`i|sev|ti|th|s|ev|ex`). Columns that merely duplicate another visible value are omitted, escaped pipes are written as `\|`, and `ev` remains the exact opaque evidence token for `drill`/`raw`.
 
 ## Cache
 

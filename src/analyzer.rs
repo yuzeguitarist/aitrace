@@ -1866,7 +1866,38 @@ fn available_views(schemas: &[SchemaRef]) -> Vec<String> {
     views
 }
 
+fn primary_preset_for_template(template: &str) -> Option<Preset> {
+    Some(match template {
+        "Activity Monitor" => Preset::Energy,
+        "Allocations" | "Game Memory" | "Leaks" => Preset::Memory,
+        "Animation Hitches" => Preset::Animation,
+        "SwiftUI" => Preset::Ui,
+        "App Launch" => Preset::Launch,
+        "Audio System Trace" => Preset::Audio,
+        "CPU Counters" => Preset::CpuCounters,
+        "CPU Profiler" | "Processor Trace" | "System Trace" | "Time Profiler" => Preset::Cpu,
+        "Core AI" | "Foundation Models" => Preset::Ai,
+        "Data Persistence" => Preset::Data,
+        "File Activity" => Preset::File,
+        "Game Performance"
+        | "Game Performance Overview"
+        | "Metal System Trace"
+        | "RealityKit Trace" => Preset::Gpu,
+        "Logging" => Preset::Oslog,
+        "Network" => Preset::Network,
+        "Power Profiler" => Preset::Power,
+        "Swift Concurrency" => Preset::Concurrency,
+        _ => return None,
+    })
+}
+
 fn auto_preset_for_trace(trace: &Path) -> Result<Preset> {
+    if let Some(preset) = detect_template_name(trace)
+        .as_deref()
+        .and_then(primary_preset_for_template)
+    {
+        return Ok(preset);
+    }
     let toc_xml = xctrace::export_toc(trace)?;
     let toc = toc::parse_toc(&toc_xml)?;
     let template = toc

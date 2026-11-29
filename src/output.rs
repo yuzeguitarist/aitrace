@@ -209,18 +209,18 @@ fn compact_finding_table(value: Value, trace: Option<&str>) -> Value {
 
     let columns = [
         ("id", "i"),
-        ("severity", "sev"),
-        ("title", "ti"),
-        ("symbol", "sym"),
-        ("module", "mod"),
-        ("thread", "th"),
-        ("score", "s"),
+        ("severity", "severity"),
+        ("title", "title"),
+        ("symbol", "symbol"),
+        ("module", "module"),
+        ("thread", "thread"),
+        ("score", "score"),
         ("percent_hint", "pct"),
         ("time_ms_hint", "ms"),
-        ("schema", "sch"),
-        ("evidence", "ev"),
-        ("excerpt", "ex"),
-        ("next", "nx"),
+        ("schema", "schema"),
+        ("evidence", "evidence"),
+        ("excerpt", "detail"),
+        ("next", "next"),
     ];
     let present = columns
         .iter()
@@ -243,7 +243,11 @@ fn compact_finding_table(value: Value, trace: Option<&str>) -> Value {
     };
     let mut metadata = Vec::new();
     let mut present = present;
-    for (key, short) in [("schema", "sch"), ("module", "mod"), ("thread", "th")] {
+    for (key, short) in [
+        ("schema", "schema"),
+        ("module", "module"),
+        ("thread", "thread"),
+    ] {
         if let Some(value) = uniform_value(key) {
             metadata.push(format!("{short}={}", escape_schema_table_field(&value)));
             present.retain(|(present_key, _)| *present_key != key);
@@ -271,7 +275,7 @@ fn compact_finding_table(value: Value, trace: Option<&str>) -> Value {
         .filter(|value| !value.is_empty())
     {
         if compacted_next_values.iter().all(|value| value == first) {
-            metadata.push(format!("nx={}", escape_schema_table_field(first)));
+            metadata.push(format!("next={}", escape_schema_table_field(first)));
             present.retain(|(key, _)| *key != "next");
         }
     }
@@ -290,7 +294,10 @@ fn compact_finding_table(value: Value, trace: Option<&str>) -> Value {
         None
     };
     if let Some(prefix) = schema_prefix.as_deref() {
-        metadata.push(format!("schp={}", escape_schema_table_field(prefix)));
+        metadata.push(format!(
+            "schema-prefix={}",
+            escape_schema_table_field(prefix)
+        ));
     }
     let ids_are_positional = rows.iter().enumerate().all(|(index, row)| {
         row.as_mapping()
@@ -706,8 +713,8 @@ findings:
         .unwrap();
         let compact = serde_yaml::to_string(&compact_value(value)).unwrap();
         assert!(compact.contains("f: |-"));
-        assert!(compact.contains("sch=NetworkConnectionStats"));
-        assert!(compact.contains("sev|ti|s|ev|ex"));
+        assert!(compact.contains("schema=NetworkConnectionStats"));
+        assert!(compact.contains("severity|title|score|evidence|detail"));
         assert!(compact.contains("low|code (863)|140.5"));
         assert!(!compact.contains("network.hotspot.1|low"));
         assert!(!compact.contains("percent_hint"));
@@ -736,7 +743,7 @@ findings:
         )
         .unwrap();
         let compact = serde_yaml::to_string(&compact_value(value)).unwrap();
-        assert!(compact.contains("schp=metal-perf-overview-layer-"));
+        assert!(compact.contains("schema-prefix=metal-perf-overview-layer-"));
         assert!(compact.contains("|count-metric|"));
         assert!(compact.contains("|duration-metric|"));
         assert!(!compact.contains("|metal-perf-overview-layer-count-metric|"));
@@ -768,11 +775,11 @@ findings:
         )
         .unwrap();
         let compact = serde_yaml::to_string(&compact_value(value)).unwrap();
-        assert!(compact.contains("nx=aitrace drill $TRACE $EV --depth 8 --budget 1000"));
-        assert!(compact.contains("sev|ti|s|ev"));
+        assert!(compact.contains("next=aitrace drill $TRACE $EV --depth 8 --budget 1000"));
+        assert!(compact.contains("severity|title|score|evidence"));
         assert!(compact.contains("- TRACE=fixtures/system-trace.trace"));
         assert!(compact.contains("- aitrace drill $TRACE ts:1:13:22 --budget 1000"));
-        assert!(!compact.contains("|nx"));
+        assert!(!compact.contains("|next"));
     }
 
     #[test]
@@ -790,6 +797,6 @@ findings:
         assert!(compact.contains("f:"));
         assert!(compact.contains("ev:c:1:2:3"));
         assert!(compact.contains("aitrace drill $TRACE $EV --depth 8 --budget 1000"));
-        assert!(compact.len() * 100 / verbose.len() < 75);
+        assert!(compact.len() * 100 / verbose.len() < 90);
     }
 }

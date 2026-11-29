@@ -541,68 +541,21 @@ fn compact_string_value(value: Value, trace: Option<&str>, evidence: Option<&str
 
 fn compact_key(key: &str) -> &str {
     match key {
-        "kind" => "k",
-        "status" => "st",
-        "checks" => "ch",
-        "detail" => "d",
-        "supported_presets" => "sp",
-        "notes" => "nt",
-        "trace_fingerprint" => "tf",
-        "cache_dir" => "cd",
-        "db_path" => "db",
-        "trace" => "t",
-        "template" => "tp",
-        "runs" => "r",
-        "schemas" => "sch",
-        "available_views" => "av",
-        "recommended_next" => "rn",
-        "cache" => "c",
-        "cache_db" => "cdb",
-        "selected_presets" => "sp",
-        "exported_tables" => "et",
-        "indexed_rows" => "ir",
-        "warnings" => "w",
-        "next_commands" => "nx",
-        "preset" => "p",
-        "run" => "r",
-        "target" => "tg",
-        "thread" => "th",
-        "coverage" => "cov",
-        "indexed_rows_for_preset" => "ir",
-        "shown_findings" => "sf",
-        "budget_chars" => "b",
-        "hidden_system_frames" => "hs",
-        "note" => "nt",
-        "findings" => "f",
-        "query" => "q",
-        "matches" => "m",
-        "resolved_evidence" => "re",
-        "focus" => "fo",
-        "nearby_evidence" => "ne",
-        "interpretation_hints" => "ih",
-        "raw_kind" => "rk",
-        "nearby" => "nb",
-        "id" => "i",
-        "severity" => "sev",
-        "title" => "ti",
-        "symbol" => "sym",
-        "module" => "mod",
-        "score" => "s",
-        "percent_hint" => "pct",
-        "time_ms_hint" => "ms",
-        "schema" => "sch",
-        "schema_name" => "sch",
-        "evidence" => "ev",
-        "excerpt" => "ex",
-        "next" => "nx",
-        "row_index" => "ri",
-        "rows_indexed" => "ri",
-        "table_index" => "tbi",
-        "bytes" => "by",
-        "text" => "tx",
-        "name" => "n",
-        "documentation" => "doc",
-        "xpath" => "xp",
+        "kind" => "type",
+        "supported_presets" | "selected_presets" => "presets",
+        "trace_fingerprint" => "fingerprint",
+        "available_views" => "views",
+        "recommended_next" | "next_commands" => "next",
+        "exported_tables" => "tables",
+        "indexed_rows" | "indexed_rows_for_preset" | "rows_indexed" => "rows",
+        "shown_findings" => "shown",
+        "budget_chars" => "budget",
+        "hidden_system_frames" => "system_rows",
+        "resolved_evidence" => "evidence",
+        "nearby_evidence" => "nearby",
+        "interpretation_hints" => "hints",
+        "row_index" => "row",
+        "table_index" => "table",
         other => other,
     }
 }
@@ -651,8 +604,8 @@ mod tests {
         let compact =
             serde_yaml::to_string(&compact_value(serde_yaml::to_value(&probe).unwrap())).unwrap();
         let verbose = serde_yaml::to_string(&probe).unwrap();
-        assert!(compact.contains("ev: ev:c:1:1:1"));
-        assert!(compact.contains("pct: 10.0"));
+        assert!(compact.contains("evidence: ev:c:1:1:1"));
+        assert!(compact.contains("percent_hint: 10.0"));
         assert!(compact.len() < verbose.len());
     }
 
@@ -683,7 +636,7 @@ next:
         )
         .unwrap();
         let compact = serde_yaml::to_string(&compact_value(value)).unwrap();
-        assert!(compact.contains("sch: |-"));
+        assert!(compact.contains("schemas: |-"));
         assert!(compact.contains("r|i|s"));
         assert!(compact.contains("1|14|time-profile"));
         assert!(compact.contains("- aitrace drill $TRACE c:1:14:6"));
@@ -712,7 +665,7 @@ findings:
         )
         .unwrap();
         let compact = serde_yaml::to_string(&compact_value(value)).unwrap();
-        assert!(compact.contains("f: |-"));
+        assert!(compact.contains("findings: |-"));
         assert!(compact.contains("schema=NetworkConnectionStats"));
         assert!(compact.contains("severity|title|score|evidence|detail"));
         assert!(compact.contains("low|code (863)|140.5"));
@@ -794,7 +747,7 @@ findings:
         let compact =
             serde_yaml::to_string(&compact_value(serde_yaml::to_value(&probe).unwrap())).unwrap();
         let verbose = serde_yaml::to_string(&probe).unwrap();
-        assert!(compact.contains("f:"));
+        assert!(compact.contains("findings:"));
         assert!(compact.contains("ev:c:1:2:3"));
         assert!(compact.contains("aitrace drill $TRACE $EV --depth 8 --budget 1000"));
         assert!(compact.len() * 100 / verbose.len() < 90);

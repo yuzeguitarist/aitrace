@@ -490,10 +490,12 @@ pub fn summary(
             .count();
     let empty = findings.is_empty();
     let note = if empty && indexed_rows == 0 {
+        let template = detect_template_name(&trace);
         let mut note = match preset {
+            Preset::Ai if template.as_deref() == Some("Foundation Models") => "no Foundation Models rows captured; the runtime may be unavailable or deviceNotEligible on this machine".to_string(),
             Preset::Ai => "no Core AI hardware rows captured; workload may be CPU-only or ANE/GPU AI instrumentation unsupported".to_string(),
             Preset::Audio => "no audio rows captured; this machine may have no active audio device/stream".to_string(),
-            Preset::Ui => "no UI/SwiftUI rows captured; workload or Instruments UI instrumentation produced no data".to_string(),
+            Preset::Ui => "no UI/SwiftUI rows captured; workload may be inactive or this Instruments/Xcode build may have empty SwiftUI instrumentation".to_string(),
             _ => "no rows captured for this preset; run inspect and choose another available view".to_string(),
         };
         let issues = xctrace::run_issue_messages(&trace);
@@ -2856,10 +2858,15 @@ fn leak_finding(
     index: usize,
     excerpt_budget: usize,
 ) -> Finding {
-    let title = if agg.frame == "unknown" || agg.frame == agg.object {
+    let frame_label = if agg.frame.starts_with("swift::swift_slowAllocTyped") {
+        "Swift runtime"
+    } else {
+        agg.frame.as_str()
+    };
+    let title = if frame_label == "unknown" || frame_label == agg.object {
         format!("{} leak", agg.object)
     } else {
-        format!("{} leak in {}", agg.object, agg.frame)
+        format!("{} leak in {}", agg.object, frame_label)
     };
     let target_match = target.is_some_and(|target| {
         agg.library.eq_ignore_ascii_case(target) || agg.frame.contains(target)

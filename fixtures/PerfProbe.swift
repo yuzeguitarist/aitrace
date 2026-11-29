@@ -71,6 +71,15 @@ func performSQLiteWork(iteration: Int) {
     #endif
 }
 
+func performLeak(iteration: Int) {
+    if iteration % 5 == 0 {
+        let size = 2048 + (iteration % 4) * 1024
+        if let leaked = malloc(size) {
+            leaked.storeBytes(of: UInt8(iteration & 0xff), as: UInt8.self)
+        }
+    }
+}
+
 func performMetalWork() {
     #if canImport(Metal)
     guard let device = MTLCreateSystemDefaultDevice(),
@@ -113,6 +122,7 @@ func runProbe(seconds: TimeInterval) {
             _ = performDatabaseLikeWork(page: page)
             performFileIO(iteration: page, log: log)
             if page % 3 == 0 { performNetworkIteration(iteration: page, log: log) }
+            performLeak(iteration: page)
             page += 1
         }
         group.leave()

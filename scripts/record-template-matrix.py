@@ -264,6 +264,9 @@ def main() -> None:
         cmd[cmd.index(str(PROBE))] = str(probe)
         if template == "Game Performance Overview":
             cmd[cmd.index("2s")] = "4s"
+        elif template == "Leaks":
+            cmd[cmd.index("2s")] = "8s"
+            cmd[cmd.index("2.5")] = "8.5"
         if template == "Core AI" and COREAI_MODELC.is_dir():
             cmd.extend([str(COREAI_MODELC), "gpu"])
         started = time.time()

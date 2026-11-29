@@ -1837,6 +1837,7 @@ fn is_memory_schema(schema_name: &str) -> bool {
         name.as_str(),
         "allocations.statistics"
             | "allocations.allocations-list"
+            | "leaks.leaks"
             | "vm-tracker.regions-map"
             | "virtual-memory"
             | "vm-tracker"
@@ -2599,6 +2600,17 @@ fn concurrency_agg_score(agg: &ConcurrencyAgg) -> f64 {
 }
 
 #[derive(Debug, Clone)]
+struct LeakAgg {
+    object: String,
+    frame: String,
+    library: String,
+    total_bytes: f64,
+    count: usize,
+    max_size: f64,
+    first_evidence: String,
+}
+
+#[derive(Debug, Clone)]
 struct MemoryAllocAgg {
     category: String,
     categories: HashMap<String, usize>,
@@ -2620,10 +2632,35 @@ fn memory_findings_from_rows(
 ) -> Vec<Finding> {
     let mut stats = Vec::<IndexedRow>::new();
     let mut allocs = HashMap::<String, MemoryAllocAgg>::new();
+    let mut leaks = HashMap::<String, LeakAgg>::new();
     let mut other = Vec::<IndexedRow>::new();
 
     for row in rows {
-        if row.schema_name == "allocations.allocations-list" {
+        if row.schema_name == "leaks.leaks" {
+            let object = first_attr(&row.flat_text, &["leaked-object", "object", "type"])
+                .unwrap_or_else(|| "unknown".to_string());
+            let frame = first_attr(&row.flat_text, &["responsible-frame", "caller"])
+                .unwrap_or_else(|| "unknown".to_string());
+            let library =
+                first_attr(&row.flat_text, &["responsible-library", "library"]).unwrap_or_default();
+            let key = format!("{object}|{frame}|{library}");
+            let size = numeric_attr(&row.flat_text, &["size", "bytes"]).unwrap_or(0.0);
+            let count = numeric_attr(&row.flat_text, &["count"])
+                .unwrap_or(1.0)
+                .max(1.0);
+            let entry = leaks.entry(key).or_insert_with(|| LeakAgg {
+                object,
+                frame,
+                library,
+                total_bytes: 0.0,
+                count: 0,
+                max_size: 0.0,
+                first_evidence: row.evidence_id.clone(),
+            });
+            entry.total_bytes += size * count;
+            entry.count += count as usize;
+            entry.max_size = entry.max_size.max(size);
+        } else if row.schema_name == "allocations.allocations-list" {
             let category =
                 first_attr(&row.flat_text, &["category"]).unwrap_or_else(|| "unknown".to_string());
             let caller = first_attr(&row.flat_text, &["responsible-caller"])
@@ -2684,13 +2721,23 @@ fn memory_findings_from_rows(
             .total_cmp(&memory_alloc_score(a, target))
             .then(b.count.cmp(&a.count))
     });
+    let mut leaks = leaks.into_values().collect::<Vec<_>>();
+    leaks.sort_by(|a, b| {
+        leak_score(b, target)
+            .total_cmp(&leak_score(a, target))
+            .then(b.count.cmp(&a.count))
+    });
 
+    let leaks_take = (limit / 3).clamp(1, 3).min(leaks.len());
     let stats_take = if callers.is_empty() {
-        limit
+        limit.saturating_sub(leaks_take)
     } else {
         (limit / 3).clamp(1, 2)
     };
     let mut out = Vec::new();
+    for agg in leaks.into_iter().take(leaks_take) {
+        out.push(leak_finding(&agg, out.len() + 1, excerpt_budget));
+    }
     for row in stats.into_iter().take(stats_take) {
         out.push(memory_stats_finding(&row, out.len() + 1, excerpt_budget));
     }
@@ -2706,6 +2753,52 @@ fn memory_findings_from_rows(
         out.push(memory_stats_finding(&row, out.len() + 1, excerpt_budget));
     }
     out
+}
+
+fn leak_score(agg: &LeakAgg, target: Option<&str>) -> f64 {
+    let target_boost = target
+        .filter(|target| agg.library.eq_ignore_ascii_case(target) || agg.frame.contains(target))
+        .map(|_| 500.0)
+        .unwrap_or(0.0);
+    agg.total_bytes / 1024.0 + agg.count as f64 * 10.0 + target_boost
+}
+
+fn leak_finding(agg: &LeakAgg, index: usize, excerpt_budget: usize) -> Finding {
+    let title = if agg.frame == "unknown" || agg.frame == agg.object {
+        agg.object.clone()
+    } else {
+        format!("{} leaks {}", agg.frame, agg.object)
+    };
+    Finding {
+        id: format!("memory.hotspot.{index}"),
+        severity: if agg.total_bytes >= 1024.0 * 1024.0 || agg.count >= 100 {
+            "high"
+        } else if agg.total_bytes >= 16.0 * 1024.0 || agg.count >= 5 {
+            "medium"
+        } else {
+            "low"
+        },
+        title: output::truncate_chars(&title, 96),
+        symbol: None,
+        module: (!agg.library.is_empty()).then(|| agg.library.clone()),
+        thread: None,
+        score: round1(agg.total_bytes / 1024.0 + agg.count as f64),
+        percent_hint: None,
+        time_ms_hint: None,
+        schema: "leaks.leaks".to_string(),
+        evidence: agg.first_evidence.clone(),
+        excerpt: output::truncate_chars(
+            &format!(
+                "leaked={} n={} peak={} lib={}",
+                format_bytes_compact(agg.total_bytes),
+                agg.count,
+                format_bytes_compact(agg.max_size),
+                output::truncate_chars(&agg.library, 40)
+            ),
+            excerpt_budget.max(96),
+        ),
+        next: String::new(),
+    }
 }
 
 fn memory_categories(agg: &MemoryAllocAgg) -> String {

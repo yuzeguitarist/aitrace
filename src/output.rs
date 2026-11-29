@@ -99,7 +99,7 @@ fn compact_schema_table(value: Value) -> Value {
     let Value::Sequence(rows) = value else {
         return value;
     };
-    if rows.iter().any(|row| !row.is_mapping()) {
+    if rows.is_empty() || rows.iter().any(|row| !row.is_mapping()) {
         return Value::Sequence(rows);
     }
 

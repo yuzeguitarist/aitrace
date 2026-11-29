@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -43,17 +44,29 @@ def run(cmd: list[str], timeout: int, env: dict[str, str]) -> dict:
         }
 
 
-def first_preset(inspect_out: str) -> str | None:
-    match = re.search(r"aitrace summary \$TRACE --preset ([a-z-]+)", inspect_out)
-    return match.group(1) if match else None
+def recommended_summary(inspect_out: str) -> str | None:
+    match = re.search(r"aitrace summary \$TRACE(?: --preset ([a-z-]+))?", inspect_out)
+    if not match:
+        return None
+    return match.group(1) or "auto"
+
+
+def slug(value: str) -> str:
+    return value.lower().replace(" ", "-")
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("templates", nargs="*", help="optional template names or slugs to validate")
+    args = parser.parse_args()
+    requested = {slug(value) for value in args.templates}
     env = os.environ.copy()
     env["AITRACE_CACHE_DIR"] = str(CACHE)
     env.setdefault("AITRACE_XCTRACE_TIMEOUT_SECS", "20")
     report = []
     for trace in sorted(MATRIX.glob("*.trace")):
+        if requested and trace.stem not in requested and slug(trace.stem) not in requested:
+            continue
         item = {"template": trace.stem}
         inspect = run([str(AITRACE), "inspect", str(trace), "--limit", "120"], 25, env)
         item["inspect"] = {"rc": inspect["rc"], "seconds": inspect["seconds"], "bytes": len(inspect["stdout"])}
@@ -63,21 +76,15 @@ def main() -> None:
             print(f"{trace.stem}: inspect failed", flush=True)
             continue
 
-        preset = first_preset(inspect["stdout"])
+        preset = recommended_summary(inspect["stdout"])
         item["preset"] = preset
         if preset:
+            command = [str(AITRACE), "summary", str(trace)]
+            if preset != "auto":
+                command.extend(["--preset", preset])
+            command.extend(["--run", "latest", "--budget", "1200"])
             summary = run(
-                [
-                    str(AITRACE),
-                    "summary",
-                    str(trace),
-                    "--preset",
-                    preset,
-                    "--run",
-                    "latest",
-                    "--budget",
-                    "1200",
-                ],
+                command,
                 70,
                 env,
             )

@@ -72,6 +72,8 @@ fn compact_value_inner(value: Value, trace: Option<&str>) -> Value {
                     compact_schema_table(value)
                 } else if matches!(key_name.as_deref(), Some("findings") | Some("matches")) {
                     compact_finding_table(value, trace)
+                } else if key_name.as_deref() == Some("coverage") {
+                    compact_coverage(value)
                 } else {
                     compact_value_inner(value, trace)
                 };
@@ -144,9 +146,9 @@ fn compact_schema_table(value: Value) -> Value {
     }
 
     let mut table = if include_name {
-        String::from("r|i|s|n")
+        String::from("run|tables|schema|name")
     } else {
-        String::from("r|i|s")
+        String::from("run|tables|schema")
     };
     for (key, indices) in groups {
         let mut fields = vec![
@@ -194,6 +196,26 @@ fn compress_index_list(indices: &[usize]) -> String {
         pos += 1;
     }
     out
+}
+
+fn compact_coverage(value: Value) -> Value {
+    let Value::Mapping(mapping) = value else {
+        return value;
+    };
+    let mut parts = Vec::new();
+    for (key, value) in mapping {
+        let key = key.as_str().map(compact_key).unwrap_or("coverage");
+        let value = yaml_scalar_text(&value);
+        if value.is_empty() {
+            continue;
+        }
+        if value.chars().any(char::is_whitespace) {
+            parts.push(format!("{key}={:?}", value));
+        } else {
+            parts.push(format!("{key}={value}"));
+        }
+    }
+    Value::String(parts.join(" "))
 }
 
 fn compact_finding_table(value: Value, trace: Option<&str>) -> Value {
@@ -637,9 +659,28 @@ next:
         .unwrap();
         let compact = serde_yaml::to_string(&compact_value(value)).unwrap();
         assert!(compact.contains("schemas: |-"));
-        assert!(compact.contains("r|i|s"));
+        assert!(compact.contains("run|tables|schema"));
         assert!(compact.contains("1|14|time-profile"));
         assert!(compact.contains("- aitrace drill $TRACE c:1:14:6"));
+    }
+
+    #[test]
+    fn compact_output_inlines_coverage_without_dropping_values() {
+        let value = serde_yaml::from_str::<Value>(
+            r#"
+coverage:
+  indexed_rows_for_preset: 5423
+  shown_findings: 8
+  budget_chars: 1200
+  hidden_system_frames: hidden
+  note: partial coverage; counts are lower bounds
+"#,
+        )
+        .unwrap();
+        let compact = serde_yaml::to_string(&compact_value(value)).unwrap();
+        assert!(compact.contains(
+            "coverage: rows=5423 shown=8 budget=1200 system_rows=hidden note=\"partial coverage; counts are lower bounds\""
+        ));
     }
 
     #[test]

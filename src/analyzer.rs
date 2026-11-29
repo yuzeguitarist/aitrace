@@ -115,6 +115,7 @@ struct Coverage {
     shown_findings: usize,
     budget_chars: usize,
     hidden_system_frames: &'static str,
+    #[serde(skip_serializing_if = "String::is_empty")]
     note: String,
 }
 
@@ -497,7 +498,7 @@ pub fn summary(
         "rows exist but filters hid them; retry without target/thread or inspect other views"
             .to_string()
     } else {
-        "schema-aware compact summary; use evidence IDs for drill/raw".to_string()
+        String::new()
     };
     if truncated_tables > 0 {
         note.push_str(&format!(
@@ -551,7 +552,7 @@ pub fn summary(
             indexed_rows_for_preset: indexed_rows,
             shown_findings: findings.len(),
             budget_chars: budget,
-            hidden_system_frames: if hide_system { "folded" } else { "shown" },
+            hidden_system_frames: if hide_system { "hidden" } else { "shown" },
             note,
         },
         next_commands,

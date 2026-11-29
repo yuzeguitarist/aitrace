@@ -246,11 +246,7 @@ fn compact_coverage(value: Value) -> Value {
         if value.is_empty() {
             continue;
         }
-        if value.chars().any(char::is_whitespace) {
-            parts.push(format!("{key}={:?}", value));
-        } else {
-            parts.push(format!("{key}={value}"));
-        }
+        parts.push(format!("{key}={value}"));
     }
     Value::String(parts.join(" "))
 }
@@ -740,7 +736,7 @@ coverage:
         .unwrap();
         let compact = serde_yaml::to_string(&compact_value(value)).unwrap();
         assert!(compact.contains(
-            "coverage: rows=5423 shown=8 budget=1200 system_rows=hidden note=\"partial coverage; counts are lower bounds\""
+            "coverage: rows=5423 shown=8 budget=1200 system_rows=hidden note=partial coverage; counts are lower bounds"
         ));
     }
 

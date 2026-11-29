@@ -114,6 +114,10 @@ struct Coverage {
     shown_findings: usize,
     budget_chars: usize,
     hidden_system_frames: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capped_tables: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    counts: Option<&'static str>,
     #[serde(skip_serializing_if = "String::is_empty")]
     note: String,
 }
@@ -481,7 +485,7 @@ pub fn summary(
             })
             .count();
     let empty = findings.is_empty();
-    let mut note = if empty && indexed_rows == 0 {
+    let note = if empty && indexed_rows == 0 {
         let mut note = match preset {
             Preset::Ai => "no Core AI hardware rows captured; workload may be CPU-only or ANE/GPU AI instrumentation unsupported".to_string(),
             Preset::Audio => "no audio rows captured; this machine may have no active audio device/stream".to_string(),
@@ -499,11 +503,6 @@ pub fn summary(
     } else {
         String::new()
     };
-    if truncated_tables > 0 {
-        note.push_str(&format!(
-            "; partial coverage: {truncated_tables} table(s) capped; counts are lower bounds"
-        ));
-    }
     let mut next_commands = findings
         .iter()
         .take(3)
@@ -552,6 +551,8 @@ pub fn summary(
             shown_findings: findings.len(),
             budget_chars: budget,
             hidden_system_frames: if hide_system { "hidden" } else { "shown" },
+            capped_tables: (truncated_tables > 0).then_some(truncated_tables),
+            counts: (truncated_tables > 0).then_some("lower-bound"),
             note,
         },
         next_commands,
@@ -1976,6 +1977,15 @@ fn template_resource_name(bytes: &[u8]) -> Option<&'static str> {
         b"ActivityMonitor" => Some("Activity Monitor"),
         b"Hitches" => Some("Animation Hitches"),
         b"AppLaunch" => Some("App Launch"),
+        b"Game" => {
+            if contains_bytes(bytes, b"Measures game memory use") {
+                Some("Game Memory")
+            } else if contains_bytes(bytes, b"low-overhead performance metrics") {
+                Some("Game Performance Overview")
+            } else {
+                Some("Game Performance")
+            }
+        }
         b"CoreAudio" => Some("Audio System Trace"),
         b"CoreAI" => Some("Core AI"),
         b"CPUBottlenecks" => Some("CPU Counters"),
@@ -2026,14 +2036,26 @@ fn detect_template_name(trace: &Path) -> Option<String> {
     if let Some(template) = template_resource_name(&bytes) {
         return Some(template.to_string());
     }
+    if contains_bytes(&bytes, b"XRLeak") {
+        return Some("Leaks".to_string());
+    }
+    if contains_bytes(&bytes, b"RealityKit") {
+        return Some("RealityKit Trace".to_string());
+    }
+    if contains_bytes(&bytes, b"System Trace") {
+        return Some("System Trace".to_string());
+    }
+    if contains_bytes(&bytes, b"Allocations List") {
+        return Some("Allocations".to_string());
+    }
     TEMPLATES
         .iter()
-        .find(|template| {
-            bytes
-                .windows(template.len())
-                .any(|window| window == template.as_bytes())
-        })
+        .find(|template| contains_bytes(&bytes, template.as_bytes()))
         .map(|template| (*template).to_string())
+}
+
+fn contains_bytes(bytes: &[u8], needle: &[u8]) -> bool {
+    bytes.windows(needle.len()).any(|window| window == needle)
 }
 
 #[derive(Debug, Clone)]
@@ -4444,17 +4466,20 @@ fn trim_find_to_budget(output: &mut FindOutput, budget: usize, format: OutputFor
 }
 
 fn compress_findings_step(findings: &mut Vec<Finding>) -> bool {
+    if shrink_longest_excerpt(findings, 64) {
+        return true;
+    }
+    if shrink_longest_title(findings, 72) {
+        return true;
+    }
+    if shrink_longest_excerpt(findings, 40) {
+        return true;
+    }
     if findings.len() > 1 {
         findings.pop();
         return true;
     }
-    if shrink_longest_excerpt(findings, 64) {
-        return true;
-    }
-    if shrink_longest_title(findings, 96) {
-        return true;
-    }
-    shrink_longest_excerpt(findings, 32)
+    shrink_longest_excerpt(findings, 24)
 }
 
 fn shrink_longest_excerpt(findings: &mut [Finding], target: usize) -> bool {
@@ -7124,6 +7149,8 @@ mod tests {
                 shown_findings: findings.len(),
                 budget_chars: 1200,
                 hidden_system_frames: "folded",
+                capped_tables: None,
+                counts: None,
                 note: "schema-aware compact summary; use evidence IDs for drill/raw".to_string(),
             },
             findings,

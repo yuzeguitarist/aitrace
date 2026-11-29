@@ -55,7 +55,7 @@ pub fn parse_toc(xml: &[u8]) -> Result<Toc> {
     reader.config_mut().trim_text(true);
 
     let mut buf = Vec::new();
-    let mut runs = Vec::new();
+    let mut runs = Vec::<RunRef>::new();
     let mut schemas = Vec::new();
 
     let mut current_run = "1".to_string();
@@ -64,10 +64,27 @@ pub fn parse_toc(xml: &[u8]) -> Result<Toc> {
     let mut table_stack: Vec<TableContext> = Vec::new();
     let mut track_stack: Vec<TrackContext> = Vec::new();
     let mut in_template_name = false;
+    let mut in_target = false;
     let mut template_name = String::new();
 
     loop {
         match reader.read_event_into(&mut buf)? {
+            Event::Start(e) if e.name().as_ref() == b"target" => {
+                in_target = true;
+            }
+            Event::End(e) if e.name().as_ref() == b"target" => {
+                in_target = false;
+            }
+            Event::Empty(e) if in_target && e.name().as_ref() == b"process" => {
+                if let Some(run) = runs.last_mut() {
+                    if run.target_name.is_none() {
+                        run.target_name = attr(&e, b"name");
+                    }
+                    if run.target_pid.is_none() {
+                        run.target_pid = attr(&e, b"pid");
+                    }
+                }
+            }
             Event::Start(e) if e.name().as_ref() == b"template-name" => {
                 in_template_name = true;
             }

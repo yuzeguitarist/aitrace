@@ -318,6 +318,7 @@ pub fn summary(
 ) -> Result<()> {
     let (conn, cache_info, resolved_run) =
         ensure_index_for(&trace, Some(preset), no_auto_index, run.as_deref())?;
+    let target = target.or_else(|| cache::get_meta(&conn, "target_name").ok().flatten());
     let findings = if preset == Preset::Cpu {
         let rows = cache::load_rows_for_preset(
             &conn,
@@ -850,10 +851,22 @@ fn build_index(
         toc::parse_toc(&toc_xml)?
     };
     let resolved_run = resolve_run_filter(&toc, run_filter)?;
+    let target_run = resolved_run
+        .as_deref()
+        .and_then(|number| toc.runs.iter().find(|run| run.number == number))
+        .or_else(|| toc.runs.last());
+    let target_name = target_run.and_then(|run| run.target_name.clone());
+    let target_pid = target_run.and_then(|run| run.target_pid.clone());
     with_transaction(conn, |conn| {
         cache::set_meta(conn, "parser_version", cache::PARSER_VERSION)?;
         cache::set_meta(conn, "trace_fingerprint", &cache_info.trace_fingerprint)?;
         cache::set_meta(conn, "complete", "false")?;
+        if let Some(target_name) = target_name.as_deref() {
+            cache::set_meta(conn, "target_name", target_name)?;
+        }
+        if let Some(target_pid) = target_pid.as_deref() {
+            cache::set_meta(conn, "target_pid", target_pid)?;
+        }
         for schema in &toc.schemas {
             cache::insert_schema(conn, schema)?;
         }

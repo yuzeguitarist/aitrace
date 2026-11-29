@@ -626,7 +626,10 @@ pub fn diagnose(
             .map(|evidence| !prior_evidence.contains(&evidence))
             .unwrap_or(true)
     });
-    let rca = rca_lines(&aggs, &rows, repo.as_deref(), target.as_deref())?;
+    let mut rca = rca_lines(&aggs, &rows, repo.as_deref(), target.as_deref())?;
+    if aggs.is_empty() {
+        rca.push("no CPU samples captured; use summary auto view for this template".to_string());
+    }
     let mut ev = Vec::new();
     for line in rca.iter().chain(top.iter()).chain(main.iter()) {
         if let Some(evidence) = evidence_from_line(line) {
@@ -649,7 +652,7 @@ pub fn diagnose(
         })
         .unwrap_or_else(|| {
             vec![format!(
-                "aitrace summary {} --preset cpu --run {} --budget 1200",
+                "aitrace summary {} --run {} --budget 1200",
                 shell_quote(&trace),
                 run
             )]

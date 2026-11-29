@@ -88,7 +88,7 @@ def main() -> None:
                 "indexed_rows": int(re.search(r"ir: (\d+)", summary["stdout"]).group(1)) if re.search(r"ir: (\d+)", summary["stdout"]) else None,
                 "findings": int(re.search(r"sf: (\d+)", summary["stdout"]).group(1)) if re.search(r"sf: (\d+)", summary["stdout"]) else None,
             }
-            evidence = re.search(r"ev: ([a-z]+:\d+:\d+:\d+)", summary["stdout"])
+            evidence = re.search(r"\b([a-z]+:\d+:\d+:\d+)\b", summary["stdout"])
             if evidence:
                 ev = evidence.group(1)
                 drill = run(

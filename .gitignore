@@ -50,3 +50,7 @@ fixtures/template-matrix/
 fixtures/UiProbe
 fixtures/UiProbe.app/
 fixtures/AudioProbe
+fixtures/CoreDataProbe
+fixtures/CoreAIProbe
+fixtures/FoundationModelsProbe
+fixtures/CoreAIProbe.mlmodelc/

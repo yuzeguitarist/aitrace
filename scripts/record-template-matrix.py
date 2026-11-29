@@ -22,6 +22,10 @@ PROBE = FIXTURES / "PerfProbe"
 UI_BINARY = FIXTURES / "UiProbe"
 UI_PROBE = FIXTURES / "UiProbe.app"
 AUDIO_PROBE = FIXTURES / "AudioProbe"
+COREDATA_PROBE = FIXTURES / "CoreDataProbe"
+COREAI_PROBE = FIXTURES / "CoreAIProbe"
+COREAI_MODELC = FIXTURES / "CoreAIProbe.mlmodelc"
+FOUNDATION_PROBE = FIXTURES / "FoundationModelsProbe"
 AITRACE = ROOT / "target" / "debug" / "aitrace"
 
 TEMPLATES = [
@@ -120,6 +124,68 @@ def main() -> None:
         ],
         check=True,
     )
+    subprocess.run(
+        [
+            "swiftc",
+            "-O",
+            "-swift-version",
+            "5",
+            "-o",
+            str(COREDATA_PROBE),
+            str(FIXTURES / "CoreDataProbe.swift"),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "swiftc",
+            "-O",
+            "-swift-version",
+            "5",
+            "-o",
+            str(COREAI_PROBE),
+            str(FIXTURES / "CoreAIProbe.swift"),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "swiftc",
+            "-O",
+            "-swift-version",
+            "5",
+            "-o",
+            str(FOUNDATION_PROBE),
+            str(FIXTURES / "FoundationModelsProbe.swift"),
+        ],
+        check=True,
+    )
+    shutil.rmtree(COREAI_MODELC, ignore_errors=True)
+    subprocess.run(
+        [
+            "xcrun",
+            "coremlcompiler",
+            "compile",
+            str(FIXTURES / "CoreAIProbe.mlmodel"),
+            str(FIXTURES),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    for binary in [PROBE, UI_BINARY, AUDIO_PROBE, COREDATA_PROBE, COREAI_PROBE, FOUNDATION_PROBE]:
+        subprocess.run(
+            [
+                "codesign",
+                "--force",
+                "--sign",
+                "-",
+                "--entitlements",
+                str(FIXTURES / "entitlements.plist"),
+                str(binary),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
     app = FIXTURES / "UiProbe.app"
     macos = app / "Contents" / "MacOS"
     macos.mkdir(parents=True, exist_ok=True)
@@ -136,7 +202,7 @@ def main() -> None:
 <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>
 """)
-    subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=False, stdout=subprocess.DEVNULL)
+    subprocess.run(["codesign", "--force", "--sign", "-", "--entitlements", str(FIXTURES / "entitlements.plist"), str(app)], check=False, stdout=subprocess.DEVNULL)
     subprocess.run(["cargo", "build"], cwd=ROOT, check=True)
 
     requested = {arg.lower() for arg in sys.argv[1:]}
@@ -168,8 +234,21 @@ def main() -> None:
             str(PROBE),
             "2.5",
         ]
-        probe = AUDIO_PROBE if template == "Audio System Trace" else UI_PROBE if template in ui_templates else PROBE
+        if template == "Audio System Trace":
+            probe = AUDIO_PROBE
+        elif template == "Data Persistence":
+            probe = COREDATA_PROBE
+        elif template == "Core AI":
+            probe = COREAI_PROBE
+        elif template == "Foundation Models":
+            probe = FOUNDATION_PROBE
+        elif template in ui_templates:
+            probe = UI_PROBE
+        else:
+            probe = PROBE
         cmd[cmd.index(str(PROBE))] = str(probe)
+        if template == "Core AI" and COREAI_MODELC.is_dir():
+            cmd.extend([str(COREAI_MODELC), "gpu"])
         started = time.time()
         rc, record_log = run(cmd, timeout=35)
         elapsed = round(time.time() - started, 2)

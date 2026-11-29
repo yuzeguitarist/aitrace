@@ -9,7 +9,7 @@ use quick_xml::Reader;
 use regex::Regex;
 use rusqlite::Connection;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -357,6 +357,17 @@ pub fn summary(
             250_000,
         )?;
         concurrency_findings_from_rows(&trace, rows, limit, budget / limit.max(1).max(2))
+    } else if uses_event_aggregation(preset) {
+        let rows = cache::load_rows_for_preset(
+            &conn,
+            preset,
+            resolved_run.as_deref(),
+            target.as_deref(),
+            thread.as_deref(),
+            false,
+            250_000,
+        )?;
+        event_findings_from_rows(preset, rows, limit, budget / limit.max(1).max(2))
     } else if preset == Preset::CpuCounters {
         let mut rows = cache::load_rows_for_preset(
             &conn,
@@ -755,10 +766,12 @@ pub fn raw(
             if let Some((table_evidence, _)) = evidence.rsplit_once(':') {
                 if let Some(table_raw) = cache::raw_fragment(&conn, table_evidence)? {
                     if let Some(row_xml) = extract_xml_row(&table_raw.text, row_index) {
+                        let text =
+                            resolve_xml_row_refs(&table_raw.text, row_index).unwrap_or(row_xml);
                         raw = Some(cache::RawFragment {
                             evidence_id: evidence.clone(),
                             kind: "row".to_string(),
-                            text: row_xml,
+                            text,
                         });
                     }
                 }
@@ -1133,15 +1146,30 @@ fn selected_presets(preset: Option<Preset>) -> Vec<Preset> {
     }
 }
 
+fn merge_schema_refs<'a>(
+    primary: Vec<&'a SchemaRef>,
+    fallback: Vec<&'a SchemaRef>,
+) -> Vec<&'a SchemaRef> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for schema in primary.into_iter().chain(fallback) {
+        if seen.insert((
+            schema.run.clone(),
+            schema.table_index,
+            schema.schema_name.clone(),
+        )) {
+            out.push(schema);
+        }
+    }
+    out
+}
+
 fn matching_schemas(schemas: &[SchemaRef], preset: Preset) -> Vec<&SchemaRef> {
     if preset == Preset::Animation {
         let primary = schemas
             .iter()
             .filter(|schema| is_primary_animation_schema(&schema.schema_name))
             .collect::<Vec<_>>();
-        if !primary.is_empty() {
-            return primary;
-        }
         let fallback = schemas
             .iter()
             .filter(|schema| {
@@ -1149,8 +1177,9 @@ fn matching_schemas(schemas: &[SchemaRef], preset: Preset) -> Vec<&SchemaRef> {
                     && !is_low_value_animation_schema(&schema.schema_name)
             })
             .collect::<Vec<_>>();
-        if !fallback.is_empty() {
-            return fallback;
+        let merged = merge_schema_refs(primary, fallback);
+        if !merged.is_empty() {
+            return merged;
         }
     }
 
@@ -1207,9 +1236,6 @@ fn matching_schemas(schemas: &[SchemaRef], preset: Preset) -> Vec<&SchemaRef> {
             .iter()
             .filter(|schema| is_primary_ui_schema(&schema.schema_name))
             .collect::<Vec<_>>();
-        if !primary.is_empty() {
-            return primary;
-        }
         let fallback = schemas
             .iter()
             .filter(|schema| {
@@ -1217,12 +1243,17 @@ fn matching_schemas(schemas: &[SchemaRef], preset: Preset) -> Vec<&SchemaRef> {
                     && !is_low_value_animation_schema(&schema.schema_name)
             })
             .collect::<Vec<_>>();
-        if !fallback.is_empty() {
-            return fallback;
+        let merged = merge_schema_refs(primary, fallback);
+        if !merged.is_empty() {
+            return merged;
         }
     }
 
     let mut domain_primary = match preset {
+        Preset::Diagnostics => schemas
+            .iter()
+            .filter(|schema| is_primary_diagnostics_schema(&schema.schema_name))
+            .collect::<Vec<_>>(),
         Preset::Energy => schemas
             .iter()
             .filter(|schema| is_primary_energy_schema(&schema.schema_name))
@@ -1305,6 +1336,41 @@ fn matching_schemas(schemas: &[SchemaRef], preset: Preset) -> Vec<&SchemaRef> {
                 .eq_ignore_ascii_case("SwiftTaskCollectionlessStateTable")
         });
     }
+    if preset == Preset::Gpu {
+        let has_driver_intervals = domain_primary.iter().any(|schema| {
+            schema
+                .schema_name
+                .eq_ignore_ascii_case("metal-driver-intervals")
+        });
+        if has_driver_intervals {
+            domain_primary.retain(|schema| {
+                matches!(
+                    schema.schema_name.to_ascii_lowercase().as_str(),
+                    "metal-driver-intervals"
+                        | "metal-gpu-execution-points"
+                        | "graphics-compiler-activity-intervals"
+                        | "graphics-compiler-spill-events"
+                )
+            });
+        } else {
+            let has_app_intervals = domain_primary.iter().any(|schema| {
+                schema
+                    .schema_name
+                    .eq_ignore_ascii_case("metal-application-intervals")
+            });
+            if has_app_intervals {
+                domain_primary.retain(|schema| {
+                    matches!(
+                        schema.schema_name.to_ascii_lowercase().as_str(),
+                        "metal-application-intervals"
+                            | "metal-gpu-execution-points"
+                            | "graphics-compiler-activity-intervals"
+                            | "graphics-compiler-spill-events"
+                    )
+                });
+            }
+        }
+    }
     if !domain_primary.is_empty() {
         return domain_primary;
     }
@@ -1319,6 +1385,13 @@ fn matching_schemas(schemas: &[SchemaRef], preset: Preset) -> Vec<&SchemaRef> {
             )
         })
         .collect()
+}
+
+fn is_primary_diagnostics_schema(schema_name: &str) -> bool {
+    matches!(
+        schema_name.to_ascii_lowercase().as_str(),
+        "hang-risks" | "potential-hangs" | "device-thermal-state-intervals"
+    )
 }
 
 fn is_primary_oslog_schema(schema_name: &str) -> bool {
@@ -1449,7 +1522,10 @@ fn is_animation_schema(schema_name: &str, name: Option<&str>) -> bool {
 
 fn is_primary_animation_schema(schema_name: &str) -> bool {
     let name = schema_name.to_ascii_lowercase();
-    matches!(name.as_str(), "hitches" | "hitches-updates")
+    matches!(
+        name.as_str(),
+        "hitches" | "hitches-updates" | "potential-hangs" | "hang-risks"
+    )
 }
 
 fn is_primary_ui_schema(schema_name: &str) -> bool {
@@ -1463,6 +1539,8 @@ fn is_primary_ui_schema(schema_name: &str) -> bool {
             | "swiftui-causes"
             | "swiftui-full-causes"
             | "swiftui-layout-updates"
+            | "potential-hangs"
+            | "hang-risks"
     )
 }
 
@@ -1600,9 +1678,9 @@ fn prioritize_views_for_trace(mut views: Vec<String>, template: Option<&str>) ->
         Some("Network") => &["network", "file", "diagnostics", "thread-state"][..],
         Some("Power Profiler") => &["power", "energy", "health", "cpu"][..],
         Some("Processor Trace") | Some("System Trace") => &[
-            "diagnostics",
             "cpu",
             "thread-state",
+            "diagnostics",
             "file",
             "memory",
             "power",
@@ -1662,7 +1740,7 @@ fn detect_template_name(trace: &Path) -> Option<String> {
         .map(|template| (*template).to_string())
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct XmlNode {
     name: String,
     attrs: Vec<(String, String)>,
@@ -2265,6 +2343,385 @@ fn concurrency_agg_score(agg: &ConcurrencyAgg) -> f64 {
     agg.total_ms * 20.0 + agg.count as f64 + if interesting { 500.0 } else { 0.0 }
 }
 
+fn uses_event_aggregation(preset: Preset) -> bool {
+    matches!(
+        preset,
+        Preset::File | Preset::Data | Preset::Gpu | Preset::Oslog
+    )
+}
+
+#[derive(Debug, Clone)]
+struct EventAgg {
+    title: String,
+    detail: String,
+    module: Option<String>,
+    thread: Option<String>,
+    total_ms: f64,
+    max_ms: f64,
+    count: usize,
+    error_count: usize,
+    bytes: f64,
+    first_evidence: String,
+    first_schema: String,
+    representative: String,
+}
+
+struct EventDescriptor {
+    key: String,
+    title: String,
+    detail: String,
+    module: Option<String>,
+}
+
+fn event_findings_from_rows(
+    preset: Preset,
+    rows: Vec<IndexedRow>,
+    limit: usize,
+    excerpt_budget: usize,
+) -> Vec<Finding> {
+    let mut aggs = HashMap::<String, EventAgg>::new();
+    for row in rows {
+        let Some(desc) = event_descriptor(preset, &row) else {
+            continue;
+        };
+        let ms = row.time_ms_hint.unwrap_or(0.0);
+        let is_error = row_is_error(preset, &row.flat_text);
+        let entry = aggs.entry(desc.key).or_insert_with(|| EventAgg {
+            title: desc.title,
+            detail: desc.detail,
+            module: desc.module.or_else(|| row.module_hint.clone()),
+            thread: row.thread_hint.as_deref().map(compact_thread_display),
+            total_ms: 0.0,
+            max_ms: 0.0,
+            count: 0,
+            error_count: 0,
+            bytes: 0.0,
+            first_evidence: row.evidence_id.clone(),
+            first_schema: row.schema_name.clone(),
+            representative: row.flat_text.clone(),
+        });
+        entry.total_ms += ms;
+        entry.max_ms = entry.max_ms.max(ms);
+        entry.count += 1;
+        entry.error_count += usize::from(is_error);
+        entry.bytes += numeric_attr(
+            &row.flat_text,
+            &[
+                "bytes",
+                "byte-count",
+                "fetch-count",
+                "allocated-size",
+                "size-in-bytes",
+            ],
+        )
+        .unwrap_or(0.0);
+    }
+
+    let mut rows = aggs.into_values().collect::<Vec<_>>();
+    rows.sort_by(|a, b| {
+        event_agg_score(preset, b)
+            .total_cmp(&event_agg_score(preset, a))
+            .then(b.count.cmp(&a.count))
+    });
+    rows.into_iter()
+        .take(limit)
+        .enumerate()
+        .map(|(index, agg)| {
+            let score = event_agg_score(preset, &agg);
+            let excerpt =
+                output::truncate_chars(&event_excerpt(preset, &agg), excerpt_budget.max(96));
+            Finding {
+                id: format!("{}.hotspot.{}", preset.as_str(), index + 1),
+                severity: event_severity(preset, &agg),
+                title: output::truncate_chars(&agg.title, 96),
+                symbol: None,
+                module: agg.module,
+                thread: agg.thread,
+                score: round1(score),
+                percent_hint: None,
+                time_ms_hint: (agg.total_ms > 0.0).then(|| round2(agg.total_ms)),
+                schema: agg.first_schema,
+                evidence: agg.first_evidence,
+                excerpt,
+                next: String::new(),
+            }
+        })
+        .collect()
+}
+
+fn event_descriptor(preset: Preset, row: &IndexedRow) -> Option<EventDescriptor> {
+    match preset {
+        Preset::File => {
+            let op = first_attr(&row.flat_text, &["syscall", "operation", "name", "type"])
+                .unwrap_or_else(|| row.schema_name.clone());
+            let caller = app_frame_caller(row).unwrap_or_default();
+            let process = process_hint(&row.flat_text);
+            let title = if caller.is_empty() {
+                op.clone()
+            } else {
+                format!("{op} in {caller}")
+            };
+            Some(EventDescriptor {
+                key: format!("{}|{}|{}", op, caller, process.as_deref().unwrap_or("")),
+                title,
+                detail: format!(
+                    "op={}{}",
+                    op,
+                    if caller.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" caller={caller}")
+                    }
+                ),
+                module: process,
+            })
+        }
+        Preset::Data => {
+            let op = row
+                .schema_name
+                .strip_prefix("core-data-")
+                .unwrap_or(&row.schema_name)
+                .to_string();
+            let entity = first_attr(
+                &row.flat_text,
+                &[
+                    "fetch-entity",
+                    "save-entity",
+                    "entity",
+                    "relationship",
+                    "request",
+                ],
+            )
+            .unwrap_or_else(|| "unknown".to_string());
+            let known = entity != "unknown";
+            Some(EventDescriptor {
+                key: format!("{}|{}", row.schema_name, entity),
+                title: if known {
+                    format!("{entity} {op}")
+                } else {
+                    op.clone()
+                },
+                detail: if known {
+                    format!("op={op} entity={entity}")
+                } else {
+                    format!("op={op}")
+                },
+                module: process_hint(&row.flat_text),
+            })
+        }
+        Preset::Gpu => {
+            let schema = row.schema_name.to_ascii_lowercase();
+            if schema.contains("current-allocated-size") || schema.contains("resource-allocations")
+            {
+                return None;
+            }
+            let driver = first_attr(
+                &row.flat_text,
+                &["gpu-driver-name", "shader-name", "label", "event-label"],
+            )
+            .unwrap_or_else(|| row.schema_name.clone());
+            let event = first_attr(
+                &row.flat_text,
+                &["event-type", "encoder", "resource-type", "name"],
+            )
+            .unwrap_or_else(|| "event".to_string());
+            let process = process_hint(&row.flat_text);
+            let title = if driver == event {
+                driver.clone()
+            } else {
+                format!("{driver} {event}")
+            };
+            Some(EventDescriptor {
+                key: format!(
+                    "{}|{}|{}|{}",
+                    row.schema_name,
+                    driver,
+                    event,
+                    process.as_deref().unwrap_or("")
+                ),
+                title,
+                detail: format!(
+                    "driver={} event={}",
+                    output::truncate_chars(&driver, 42),
+                    event
+                ),
+                module: process,
+            })
+        }
+        Preset::Oslog => {
+            let ty =
+                attr_value(&row.flat_text, "message-type").unwrap_or_else(|| "log".to_string());
+            let sub =
+                attr_value(&row.flat_text, "subsystem").unwrap_or_else(|| "unknown".to_string());
+            let cat =
+                attr_value(&row.flat_text, "category").unwrap_or_else(|| "default".to_string());
+            let fmt = attr_value(&row.flat_text, "format-string")
+                .or_else(|| attr_value(&row.flat_text, "message"))
+                .unwrap_or_else(|| row.schema_name.clone());
+            Some(EventDescriptor {
+                key: format!("{ty}|{sub}|{cat}|{fmt}"),
+                title: format!("{sub}/{cat} {ty}"),
+                detail: format!("type={ty} sub={sub} cat={cat}"),
+                module: Some(sub),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn app_frame_caller(row: &IndexedRow) -> Option<String> {
+    let process = process_hint(&row.flat_text)?;
+    let process_name = process.split_whitespace().next()?.trim();
+    let frames = stack_frame_candidates(&row.flat_text);
+    frames
+        .iter()
+        .find(|(_, binary)| binary.as_deref() == Some(process_name))
+        .map(|(symbol, _)| normalize_swift_symbol(symbol))
+        .filter(|symbol| plausible_symbol(symbol) && !is_low_signal_symbol(symbol))
+        .or_else(|| {
+            frames
+                .iter()
+                .map(|(symbol, _)| normalize_swift_symbol(symbol))
+                .find(|symbol| {
+                    plausible_symbol(symbol)
+                        && !is_low_signal_symbol(symbol)
+                        && !is_system_text(symbol)
+                })
+        })
+}
+
+fn row_is_error(preset: Preset, text: &str) -> bool {
+    if preset == Preset::Oslog {
+        return false;
+    }
+    if let Some(errno) = first_attr(text, &["errno", "error-number"]) {
+        return errno
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse::<i64>()
+            .map(|value| value != 0)
+            .unwrap_or(false);
+    }
+    if let Some(error) = attr_value(text, "error") {
+        let lower = error.to_ascii_lowercase();
+        return !(lower.is_empty()
+            || lower == "0"
+            || lower == "none"
+            || lower.contains("success")
+            || lower.contains("no error"));
+    }
+    if preset == Preset::File {
+        if let Some(signature) = attr_value(text, "signature") {
+            return signature.contains("= -") || signature.to_ascii_lowercase().contains("errno");
+        }
+    }
+    false
+}
+
+fn event_agg_score(preset: Preset, agg: &EventAgg) -> f64 {
+    match preset {
+        Preset::Oslog => {
+            let ty = attr_value(&agg.representative, "message-type")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let sub = attr_value(&agg.representative, "subsystem").unwrap_or_default();
+            let base = match ty.as_str() {
+                "fault" => 1000.0,
+                "error" => 700.0,
+                "warning" => 250.0,
+                _ => 10.0,
+            };
+            let platform_multiplier = if sub.starts_with("com.apple.") {
+                0.35
+            } else {
+                1.0
+            };
+            base * platform_multiplier + (agg.count as f64).ln_1p() * 20.0
+        }
+        Preset::File => {
+            agg.total_ms * 100.0
+                + agg.max_ms * 20.0
+                + agg.error_count as f64 * 5.0
+                + agg.count as f64 * 0.1
+                + agg.bytes / 1_048_576.0
+        }
+        Preset::Data => agg.total_ms * 100.0 + agg.max_ms * 20.0 + agg.count as f64,
+        Preset::Gpu => agg.total_ms * 100.0 + agg.max_ms * 10.0 + agg.count as f64,
+        _ => agg.total_ms + agg.count as f64,
+    }
+}
+
+fn event_severity(preset: Preset, agg: &EventAgg) -> &'static str {
+    if preset == Preset::Oslog {
+        let ty = attr_value(&agg.representative, "message-type")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        return match ty.as_str() {
+            "fault" => "high",
+            "error" if agg.count >= 3 => "high",
+            "error" => "medium",
+            "warning" => "medium",
+            _ => "low",
+        };
+    }
+    if agg.max_ms >= 100.0 || agg.total_ms >= 500.0 {
+        "high"
+    } else if agg.max_ms >= 10.0 || agg.total_ms >= 20.0 || agg.error_count >= 50 {
+        "medium"
+    } else {
+        "low"
+    }
+}
+
+fn event_excerpt(preset: Preset, agg: &EventAgg) -> String {
+    if preset == Preset::Oslog {
+        let msg = attr_value(&agg.representative, "message").unwrap_or_default();
+        return format!(
+            "n={} {} msg={}",
+            agg.count,
+            agg.detail,
+            output::truncate_chars(&msg, 90)
+        );
+    }
+    let mut out = format!(
+        "total={} max={} n={} {}",
+        format_duration_ms(agg.total_ms),
+        format_duration_ms(agg.max_ms),
+        agg.count,
+        agg.detail
+    );
+    if agg.error_count > 0 {
+        out.push_str(&format!(" err={}", agg.error_count));
+    }
+    if agg.bytes > 0.0 {
+        out.push_str(&format!(" bytes={}", format_bytes_compact(agg.bytes)));
+    }
+    out
+}
+
+fn format_duration_ms(ms: f64) -> String {
+    if ms >= 1000.0 {
+        format!("{:.2}s", ms / 1000.0)
+    } else if ms >= 1.0 {
+        format!("{ms:.0}ms")
+    } else if ms > 0.0 {
+        format!("{:.0}us", ms * 1000.0)
+    } else {
+        "0ms".to_string()
+    }
+}
+
+fn format_bytes_compact(bytes: f64) -> String {
+    if bytes >= 1_048_576.0 {
+        format!("{:.1}MB", bytes / 1_048_576.0)
+    } else if bytes >= 1024.0 {
+        format!("{:.0}KB", bytes / 1024.0)
+    } else {
+        format!("{bytes:.0}B")
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ThreadStateAgg {
     state: String,
@@ -2529,8 +2986,11 @@ fn cpu_symbols_for_row(row: &IndexedRow) -> Vec<String> {
 
 fn stack_frame_candidates(text: &str) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
-    if let Some(pos) = text.find("stack=") {
-        let after = &text[pos + "stack=".len()..];
+    for key in ["stack=", "backtrace="] {
+        let Some(pos) = text.find(key) else {
+            continue;
+        };
+        let after = &text[pos + key.len()..];
         let end = next_attr_offset(after).unwrap_or(after.len());
         for frame in after[..end].split(" < ") {
             let frame = frame.trim();
@@ -3186,6 +3646,151 @@ fn extract_xml_row(xml: &str, wanted_row_index: usize) -> Option<String> {
     None
 }
 
+fn resolve_xml_row_refs(xml: &str, wanted_row_index: usize) -> Option<String> {
+    let root = parse_xml_forest(xml)?;
+    let mut refs = HashMap::new();
+    collect_xml_refs(&root, &mut refs);
+    let mut row_index = 0usize;
+    let row = find_xml_row(&root, wanted_row_index, &mut row_index)?;
+    let mut emitted = HashSet::new();
+    Some(serialize_xml_node_resolved(&row, &refs, &mut emitted, 0))
+}
+
+fn parse_xml_forest(xml: &str) -> Option<XmlNode> {
+    let mut reader = Reader::from_reader(Cursor::new(xml.as_bytes()));
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut root = XmlNode {
+        name: "#root".to_string(),
+        attrs: Vec::new(),
+        text: String::new(),
+        children: Vec::new(),
+    };
+    let mut stack = Vec::<XmlNode>::new();
+
+    loop {
+        match reader.read_event_into(&mut buf).ok()? {
+            Event::Start(e) => stack.push(XmlNode::new(&e)),
+            Event::Empty(e) => {
+                let node = XmlNode::new(&e);
+                if let Some(parent) = stack.last_mut() {
+                    parent.children.push(node);
+                } else {
+                    root.children.push(node);
+                }
+            }
+            Event::Text(e) => {
+                if let Some(node) = stack.last_mut() {
+                    let raw = String::from_utf8_lossy(e.as_ref());
+                    let text = quick_xml::escape::unescape(&raw)
+                        .map(|text| text.into_owned())
+                        .unwrap_or_else(|_| raw.into_owned());
+                    node.push_text(text.trim());
+                }
+            }
+            Event::GeneralRef(e) => {
+                if let Some(node) = stack.last_mut() {
+                    node.push_text(&resolve_xml_ref(&e));
+                }
+            }
+            Event::CData(e) => {
+                if let Some(node) = stack.last_mut() {
+                    node.push_text(String::from_utf8_lossy(e.as_ref()).trim());
+                }
+            }
+            Event::End(_) => {
+                if let Some(node) = stack.pop() {
+                    if let Some(parent) = stack.last_mut() {
+                        parent.children.push(node);
+                    } else {
+                        root.children.push(node);
+                    }
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    Some(root)
+}
+
+fn collect_xml_refs<'a>(node: &'a XmlNode, refs: &mut HashMap<String, &'a XmlNode>) {
+    if let Some(id) = node.attr("id") {
+        refs.insert(id.to_string(), node);
+    }
+    for child in &node.children {
+        collect_xml_refs(child, refs);
+    }
+}
+
+fn find_xml_row(node: &XmlNode, wanted: usize, index: &mut usize) -> Option<XmlNode> {
+    if node.name == "row" {
+        *index += 1;
+        if *index == wanted {
+            return Some(node.clone());
+        }
+    }
+    for child in &node.children {
+        if let Some(row) = find_xml_row(child, wanted, index) {
+            return Some(row);
+        }
+    }
+    None
+}
+
+fn serialize_xml_node_resolved(
+    node: &XmlNode,
+    refs: &HashMap<String, &XmlNode>,
+    emitted: &mut HashSet<String>,
+    depth: usize,
+) -> String {
+    if depth > 24 {
+        return String::new();
+    }
+    let ref_id = node.attr("ref");
+    let resolved = ref_id.and_then(|id| refs.get(id).copied()).unwrap_or(node);
+    if let Some(id) = resolved.attr("id") {
+        if ref_id.is_some() && emitted.contains(id) {
+            return format!("<{} ref=\"{}\"/>", resolved.name, escape_xml_attr(id));
+        }
+        emitted.insert(id.to_string());
+    }
+    let mut out = format!("<{}", resolved.name);
+    for (key, value) in &resolved.attrs {
+        if key == "ref" {
+            continue;
+        }
+        out.push_str(&format!(" {}=\"{}\"", key, escape_xml_attr(value)));
+    }
+    let children = resolved
+        .children
+        .iter()
+        .map(|child| serialize_xml_node_resolved(child, refs, emitted, depth + 1))
+        .collect::<String>();
+    let text = escape_xml_text(resolved.text.trim());
+    if children.is_empty() && text.is_empty() {
+        out.push_str("/>");
+    } else {
+        out.push('>');
+        out.push_str(&text);
+        out.push_str(&children);
+        out.push_str(&format!("</{}>", resolved.name));
+    }
+    out
+}
+
+fn escape_xml_text(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn escape_xml_attr(value: &str) -> String {
+    escape_xml_text(value).replace('"', "&quot;")
+}
+
 fn row_index_from_evidence(evidence: &str) -> Option<usize> {
     evidence.rsplit(':').next()?.parse().ok()
 }
@@ -3416,9 +4021,9 @@ fn severity_for_preset(preset: Preset, row: &IndexedRow, score: f64, unit: &str)
             }
         }
         Preset::Animation => {
-            if row.time_ms_hint.unwrap_or(0.0) >= 500.0 || score >= 20_000.0 {
+            if row.time_ms_hint.unwrap_or(0.0) >= 250.0 || score >= 20_000.0 {
                 "high"
-            } else if row.time_ms_hint.unwrap_or(0.0) >= 100.0 || score >= 2_000.0 {
+            } else if row.time_ms_hint.unwrap_or(0.0) >= 33.0 || score >= 2_000.0 {
                 "medium"
             } else {
                 "low"
@@ -4397,6 +5002,7 @@ fn animation_title_hint(text: &str) -> Option<String> {
     attr_value(text, "name")
         .or_else(|| attr_value(text, "animation-name"))
         .or_else(|| attr_value(text, "hitch-type"))
+        .or_else(|| attr_value(text, "hang-type"))
         .or_else(|| attr_value(text, "event-concept"))
         .or_else(|| attr_value(text, "category"))
         .map(|value| output::truncate_chars(&value, 96))
@@ -4491,6 +5097,7 @@ fn animation_excerpt(text: &str) -> String {
         "animation-name",
         "category",
         "hitch-type",
+        "hang-type",
         "fps",
         "frame-rate",
         "dropped-frame-count",
@@ -5452,6 +6059,25 @@ mod tests {
             Some("<row><a>2</a></row>")
         );
         assert_eq!(extract_xml_row(xml, 3).as_deref(), Some("<row a=\"3\"/>"));
+    }
+
+    #[test]
+    fn raw_rows_resolve_references_once() {
+        let xml = r#"<root><row><string id="3" fmt="ProbeItem">ProbeItem</string></row><row><string ref="3"/><string ref="3"/><uint64 id="4" fmt="100">100</uint64></row></root>"#;
+        let resolved = resolve_xml_row_refs(xml, 2).unwrap();
+        assert!(resolved.contains("fmt=\"ProbeItem\""));
+        assert!(resolved.contains("<string ref=\"3\"/>"));
+        assert!(resolved.contains("fmt=\"100\""));
+    }
+
+    #[test]
+    fn stack_frames_are_read_from_backtrace_key() {
+        let frames = stack_frame_candidates(
+            "duration=1 ms backtrace=fsync [libsystem_kernel.dylib] < performSQLiteWork(iteration:) [PerfProbe]",
+        );
+        assert!(frames.iter().any(|(symbol, binary)| {
+            symbol == "performSQLiteWork(iteration:)" && binary.as_deref() == Some("PerfProbe")
+        }));
     }
 
     #[test]

@@ -52,6 +52,9 @@ struct ContentView: View {
                 }
                 tick += Int(value & 1)
             }
+            if tick % 45 == 0 {
+                usleep(70_000)
+            }
         }
     }
 }

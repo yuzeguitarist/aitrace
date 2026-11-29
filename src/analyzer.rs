@@ -637,11 +637,13 @@ pub fn diagnose(
         .filter_map(|line| evidence_from_line(line))
         .collect::<BTreeSet<_>>();
     if !rca_evidence.is_empty() {
-        top.retain(|line| {
+        let not_in_rca = |line: &String| {
             evidence_from_line(line)
                 .map(|evidence| !rca_evidence.contains(&evidence))
                 .unwrap_or(true)
-        });
+        };
+        top.retain(not_in_rca);
+        main.retain(not_in_rca);
     }
     let mut ev = Vec::new();
     for line in rca.iter().chain(top.iter()).chain(main.iter()) {

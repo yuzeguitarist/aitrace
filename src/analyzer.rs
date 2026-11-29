@@ -2616,7 +2616,7 @@ fn memory_alloc_finding(
 fn uses_event_aggregation(preset: Preset) -> bool {
     matches!(
         preset,
-        Preset::File | Preset::Data | Preset::Gpu | Preset::Oslog
+        Preset::File | Preset::Data | Preset::Gpu | Preset::Oslog | Preset::Network
     )
 }
 
@@ -2674,17 +2674,24 @@ fn event_findings_from_rows(
         entry.max_ms = entry.max_ms.max(ms);
         entry.count += 1;
         entry.error_count += usize::from(is_error);
-        entry.bytes += numeric_attr(
-            &row.flat_text,
-            &[
-                "bytes",
-                "byte-count",
-                "fetch-count",
-                "allocated-size",
-                "size-in-bytes",
-            ],
-        )
-        .unwrap_or(0.0);
+        entry.bytes += if preset == Preset::Network {
+            ["bytes-in", "bytes-out", "rx-bytes", "tx-bytes"]
+                .iter()
+                .map(|key| numeric_attr(&row.flat_text, &[*key]).unwrap_or(0.0))
+                .sum()
+        } else {
+            numeric_attr(
+                &row.flat_text,
+                &[
+                    "bytes",
+                    "byte-count",
+                    "fetch-count",
+                    "allocated-size",
+                    "size-in-bytes",
+                ],
+            )
+            .unwrap_or(0.0)
+        };
     }
 
     let mut rows = aggs.into_values().collect::<Vec<_>>();
@@ -2777,6 +2784,43 @@ fn event_descriptor(preset: Preset, row: &IndexedRow) -> Option<EventDescriptor>
                     format!("op={op}")
                 },
                 module: process_hint(&row.flat_text),
+            })
+        }
+        Preset::Network => {
+            let schema = row.schema_name.to_ascii_lowercase();
+            if schema == "network-connection-update" {
+                return None;
+            }
+            let serial = first_attr(&row.flat_text, &["connection-serial", "serial-number"])
+                .unwrap_or_else(|| row.schema_name.clone());
+            let process = first_attr(&row.flat_text, &["process", "process-name"]);
+            let conn = first_attr(
+                &row.flat_text,
+                &["description", "local-address", "remote-address"],
+            )
+            .unwrap_or_default();
+            let title = process.clone().unwrap_or_else(|| {
+                if conn.is_empty() {
+                    row.schema_name.clone()
+                } else {
+                    conn.clone()
+                }
+            });
+            Some(EventDescriptor {
+                key: format!("{}|{}", row.schema_name, serial),
+                title,
+                detail: format!(
+                    "conn={}{}{}",
+                    output::truncate_chars(&conn, 90),
+                    process
+                        .as_ref()
+                        .map(|process| format!(" proc={process}"))
+                        .unwrap_or_default(),
+                    first_attr(&row.flat_text, &["avg-round-trip", "average-rtt"])
+                        .map(|rtt| format!(" rtt={rtt}"))
+                        .unwrap_or_default()
+                ),
+                module: first_attr(&row.flat_text, &["interface", "network-protocol"]),
             })
         }
         Preset::Gpu => {
@@ -2918,6 +2962,14 @@ fn event_agg_score(preset: Preset, agg: &EventAgg) -> f64 {
         }
         Preset::Data => agg.total_ms * 100.0 + agg.max_ms * 20.0 + agg.count as f64,
         Preset::Gpu => agg.total_ms * 100.0 + agg.max_ms * 10.0 + agg.count as f64,
+        Preset::Network => {
+            let base = agg.bytes / 1024.0 + agg.count as f64 * 2.0;
+            if agg.first_schema == "network-connection-detected" {
+                base * 0.2
+            } else {
+                base
+            }
+        }
         _ => agg.total_ms + agg.count as f64,
     }
 }
@@ -2954,13 +3006,17 @@ fn event_excerpt(preset: Preset, agg: &EventAgg) -> String {
             output::truncate_chars(&msg, 90)
         );
     }
-    let mut out = format!(
-        "total={} max={} n={} {}",
-        format_duration_ms(agg.total_ms),
-        format_duration_ms(agg.max_ms),
-        agg.count,
-        agg.detail
-    );
+    let mut out = if preset == Preset::Network {
+        format!("n={} {}", agg.count, agg.detail)
+    } else {
+        format!(
+            "total={} max={} n={} {}",
+            format_duration_ms(agg.total_ms),
+            format_duration_ms(agg.max_ms),
+            agg.count,
+            agg.detail
+        )
+    };
     if agg.error_count > 0 {
         out.push_str(&format!(" err={}", agg.error_count));
     }

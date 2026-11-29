@@ -23,6 +23,10 @@ struct InspectOutput {
     kind: &'static str,
     trace: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     template: Option<String>,
     runs: Vec<crate::toc::RunRef>,
     schemas: Vec<InspectSchema>,
@@ -194,7 +198,30 @@ type SchemaExportResult = (SchemaRef, Result<ExportedRows>);
 
 pub fn inspect(trace: PathBuf, format: OutputFormat, limit: usize) -> Result<()> {
     validate_trace(&trace)?;
-    let toc_xml = xctrace::export_toc(&trace)?;
+    let toc_xml = match xctrace::export_toc(&trace) {
+        Ok(xml) => xml,
+        Err(error) => {
+            let issues = xctrace::run_issue_messages(&trace);
+            if issues.is_empty() || !error.to_string().contains("run data is missing") {
+                return Err(error);
+            }
+            let output = InspectOutput {
+                kind: "aitrace.inspect.v1",
+                trace: trace.display().to_string(),
+                status: Some("unsupported"),
+                note: Some(format!(
+                    "no exportable run data; run issues: {}",
+                    issues.join(" | ")
+                )),
+                template: detect_template_name(&trace),
+                runs: Vec::new(),
+                schemas: Vec::new(),
+                available_views: Vec::new(),
+                recommended_next: Vec::new(),
+            };
+            return output::print(format, &output);
+        }
+    };
     let toc = toc::parse_toc(&toc_xml)?;
     let template = toc
         .template_name
@@ -235,6 +262,8 @@ pub fn inspect(trace: PathBuf, format: OutputFormat, limit: usize) -> Result<()>
     let output = InspectOutput {
         kind: "aitrace.inspect.v1",
         trace: trace_s.clone(),
+        status: None,
+        note: None,
         template,
         runs,
         schemas: schemas
@@ -1832,6 +1861,39 @@ fn prioritize_views_for_trace(mut views: Vec<String>, template: Option<&str>) ->
     ordered
 }
 
+fn template_resource_name(bytes: &[u8]) -> Option<&'static str> {
+    let marker = b"rsrc://template";
+    let start = bytes
+        .windows(marker.len())
+        .position(|window| window == marker)?
+        + marker.len();
+    let end = bytes[start..]
+        .iter()
+        .position(|byte| !byte.is_ascii_alphanumeric())
+        .map(|pos| start + pos)
+        .unwrap_or(bytes.len());
+    match bytes.get(start..end)? {
+        b"ActivityMonitor" => Some("Activity Monitor"),
+        b"Hitches" => Some("Animation Hitches"),
+        b"AppLaunch" => Some("App Launch"),
+        b"CoreAudio" => Some("Audio System Trace"),
+        b"CoreAI" => Some("Core AI"),
+        b"CPUBottlenecks" => Some("CPU Counters"),
+        b"CPUProfiler" => Some("CPU Profiler"),
+        b"CoreData" => Some("Data Persistence"),
+        b"FileActivity" => Some("File Activity"),
+        b"FoundationModels" => Some("Foundation Models"),
+        b"Logging" => Some("Logging"),
+        b"MetalSystemTrace" => Some("Metal System Trace"),
+        b"Network" => Some("Network"),
+        b"PowerProfiler" => Some("Power Profiler"),
+        b"ProcessorTrace" => Some("Processor Trace"),
+        b"SwiftConcurrency" => Some("Swift Concurrency"),
+        b"SwiftUI" => Some("SwiftUI"),
+        _ => None,
+    }
+}
+
 fn detect_template_name(trace: &Path) -> Option<String> {
     const TEMPLATES: &[&str] = &[
         "Game Performance Overview",
@@ -1861,6 +1923,9 @@ fn detect_template_name(trace: &Path) -> Option<String> {
         "SwiftUI",
     ];
     let bytes = fs::read(trace.join("form.template")).ok()?;
+    if let Some(template) = template_resource_name(&bytes) {
+        return Some(template.to_string());
+    }
     TEMPLATES
         .iter()
         .find(|template| {

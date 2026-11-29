@@ -2570,13 +2570,29 @@ fn concurrency_findings_from_rows(
             .or_else(|| attr_value(&row.flat_text, "enqueued-actor"));
         let state = attr_value(&row.flat_text, "state")
             .or_else(|| attr_value(&row.flat_text, "thread-state"));
-        let title = task
+        let base_title = task
             .clone()
             .or_else(|| actor.clone())
             .or_else(|| state.clone())
             .unwrap_or_else(|| row.schema_name.clone());
+        let state_label = state.as_deref().map(|state| {
+            let lower = state.to_ascii_lowercase();
+            if lower == "continuation" {
+                "continuation wait"
+            } else if lower.contains("suspend") {
+                "suspended"
+            } else if lower.contains("running") {
+                "running"
+            } else {
+                state
+            }
+        });
+        let title = state_label
+            .map(|label| format!("{base_title} {label}"))
+            .unwrap_or(base_title);
         let key = format!(
-            "{}|{}|{}",
+            "{}|{}|{}|{}",
+            row.schema_name,
             task.as_deref().unwrap_or(""),
             actor.as_deref().unwrap_or(""),
             state.as_deref().unwrap_or("")
@@ -2606,6 +2622,7 @@ fn concurrency_findings_from_rows(
         .enumerate()
         .map(|(index, agg)| {
             let score = concurrency_agg_score(&agg);
+            let sample_metric = agg.first_schema.starts_with("SwiftConcurrecy");
             Finding {
                 id: format!("concurrency.hotspot.{}", index + 1),
                 severity: if score >= 500.0 {
@@ -2626,17 +2643,10 @@ fn concurrency_findings_from_rows(
                 evidence: agg.first_evidence,
                 excerpt: output::truncate_chars(
                     &format!(
-                        "dur={} n={}{}{}",
+                        "{}={} n={}",
+                        if sample_metric { "cpu" } else { "dur" },
                         round2(agg.total_ms),
-                        agg.count,
-                        agg.state
-                            .as_ref()
-                            .map(|state| format!(" state={state}"))
-                            .unwrap_or_default(),
-                        agg.actor
-                            .as_ref()
-                            .map(|actor| format!(" actor={}", output::truncate_chars(actor, 48)))
-                            .unwrap_or_default()
+                        agg.count
                     ),
                     excerpt_budget.max(96),
                 ),

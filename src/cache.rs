@@ -7,11 +7,10 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
 use std::fs::OpenOptions;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-pub const PARSER_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-perf15");
+pub const PARSER_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-perf44");
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CacheInfo {
@@ -111,12 +110,75 @@ pub fn trace_fingerprint(trace: &Path, xctrace_version: &str) -> Result<String> 
 pub fn db_path_for(trace: &Path, xctrace_version: &str) -> Result<CacheInfo> {
     let fingerprint = trace_fingerprint(trace, xctrace_version)?;
     let dir = ensure_cache_dir()?;
-    let db_path = dir.join(format!("{}.db", fingerprint));
+    let path_key = trace_path_key(trace);
+    let db_path = dir.join(format!("{path_key}-{fingerprint}.db"));
+    migrate_legacy_db(&dir, &fingerprint, &db_path);
+    remove_stale_trace_dbs(&dir, &path_key, &db_path);
     Ok(CacheInfo {
         trace_fingerprint: fingerprint,
         cache_dir: dir.display().to_string(),
         db_path: db_path.display().to_string(),
     })
+}
+
+pub fn trace_path_key(trace: &Path) -> String {
+    let path = fs::canonicalize(trace).unwrap_or_else(|_| trace.to_path_buf());
+    blake3::hash(path.to_string_lossy().as_bytes())
+        .to_hex()
+        .chars()
+        .take(16)
+        .collect()
+}
+
+fn migrate_legacy_db(dir: &Path, fingerprint: &str, db_path: &Path) {
+    if db_path.exists() {
+        return;
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let legacy = dir.join(format!("{fingerprint}.db{suffix}"));
+        let modern = dir.join(format!(
+            "{}.db{suffix}",
+            db_path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or_default()
+        ));
+        if legacy.exists() {
+            let _ = fs::rename(legacy, modern);
+        }
+    }
+}
+
+fn remove_stale_trace_dbs(dir: &Path, path_key: &str, current: &Path) {
+    let current_name = current.file_name().and_then(|name| name.to_str());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(&format!("{path_key}-")) || Some(name) == current_name {
+            continue;
+        }
+        if !(name.ends_with(".db")
+            || name.ends_with(".db-wal")
+            || name.ends_with(".db-shm")
+            || name.ends_with(".toc"))
+        {
+            continue;
+        }
+        let is_current_sidecar = current_name.is_some_and(|current| {
+            let stem = current.strip_suffix(".db").unwrap_or(current);
+            name.strip_suffix("-wal") == Some(current)
+                || name.strip_suffix("-shm") == Some(current)
+                || name.strip_suffix(".toc") == Some(stem)
+        });
+        if !is_current_sidecar {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn fingerprint_path(root: &Path, path: &Path, hasher: &mut Hasher) -> Result<()> {
@@ -131,21 +193,7 @@ fn fingerprint_path(root: &Path, path: &Path, hasher: &mut Hasher) -> Result<()>
         }
     }
 
-    if meta.is_file() {
-        let mut file = fs::File::open(path)
-            .with_context(|| format!("failed to open {} for fingerprinting", path.display()))?;
-        let mut buf = [0u8; 64 * 1024];
-        let mut remaining = 1024 * 1024usize;
-        while remaining > 0 {
-            let chunk_len = buf.len().min(remaining);
-            let read_len = file.read(&mut buf[..chunk_len])?;
-            if read_len == 0 {
-                break;
-            }
-            hasher.update(&buf[..read_len]);
-            remaining -= read_len;
-        }
-    } else if meta.is_dir() {
+    if meta.is_dir() {
         let mut entries = fs::read_dir(path)?
             .flatten()
             .map(|entry| entry.path())
@@ -168,6 +216,7 @@ pub fn open_db(db_path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(None, "cache_size", -64_000)?;
+    conn.pragma_update(None, "busy_timeout", 30_000)?;
     init_db(&conn)?;
     Ok(conn)
 }
@@ -244,6 +293,30 @@ pub fn get_meta(conn: &Connection, key: &str) -> Result<Option<String>> {
             |row| row.get(0),
         )
         .optional()?)
+}
+
+pub fn meta_entries_with_prefix(conn: &Connection, prefix: &str) -> Result<Vec<(String, String)>> {
+    let mut stmt =
+        conn.prepare("SELECT key, value FROM trace_meta WHERE key LIKE ?1 ESCAPE '\\'")?;
+    let escaped = prefix
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let rows = stmt.query_map(params![format!("{escaped}%")], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
+pub fn clear_truncation_meta_for_presets(conn: &Connection, presets: &[&str]) -> Result<()> {
+    for (key, _) in meta_entries_with_prefix(conn, "truncated:")? {
+        let preset = key.split(':').nth(1).unwrap_or_default();
+        if presets.contains(&preset) {
+            conn.execute("DELETE FROM trace_meta WHERE key = ?1", params![key])?;
+        }
+    }
+    Ok(())
 }
 
 pub fn clear_index(conn: &Connection) -> Result<()> {
@@ -629,6 +702,10 @@ pub fn raw_fragment(conn: &Connection, evidence_id: &str) -> Result<Option<RawFr
 }
 
 pub fn indexed_preset_exists(conn: &Connection, preset: Preset) -> Result<bool> {
+    let key = format!("indexed:{}:any", preset.as_str());
+    if get_meta(conn, &key)?.as_deref() == Some("true") {
+        return Ok(true);
+    }
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM rows WHERE preset = ?1",
         params![preset.as_str()],
@@ -638,6 +715,10 @@ pub fn indexed_preset_exists(conn: &Connection, preset: Preset) -> Result<bool> 
 }
 
 pub fn indexed_preset_run_exists(conn: &Connection, preset: Preset, run: &str) -> Result<bool> {
+    let key = format!("indexed:{}:run:{}", preset.as_str(), run);
+    if get_meta(conn, &key)?.as_deref() == Some("true") {
+        return Ok(true);
+    }
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM rows WHERE preset = ?1 AND run = ?2",
         params![preset.as_str(), run],
@@ -647,6 +728,12 @@ pub fn indexed_preset_run_exists(conn: &Connection, preset: Preset, run: &str) -
 }
 
 pub fn latest_indexed_run(conn: &Connection, preset: Option<Preset>) -> Result<Option<String>> {
+    let key = preset
+        .map(|preset| format!("latest_indexed_run:{}", preset.as_str()))
+        .unwrap_or_else(|| "latest_indexed_run:any".to_string());
+    if let Some(run) = get_meta(conn, &key)? {
+        return Ok(Some(run));
+    }
     let sql = if preset.is_some() {
         r#"
         SELECT run FROM rows
@@ -730,12 +817,29 @@ fn row_from_sql(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedRow> {
     })
 }
 
-fn is_obvious_system_row(row: &IndexedRow) -> bool {
+pub(crate) fn is_obvious_system_row(row: &IndexedRow) -> bool {
+    if let Some(pos) = row.flat_text.find("stack=") {
+        let has_non_system_binary = row.flat_text[pos + "stack=".len()..]
+            .split(" < ")
+            .filter_map(|frame| {
+                let frame = frame.trim();
+                if !frame.ends_with(']') {
+                    return None;
+                }
+                frame
+                    .rfind(" [")
+                    .map(|start| frame[start + 2..frame.len() - 1].trim())
+            })
+            .any(|binary| !is_system_binary(binary));
+        if has_non_system_binary {
+            return false;
+        }
+    }
+
     let joined = format!(
-        "{} {} {}",
+        "{} {}",
         row.symbol_hint.as_deref().unwrap_or(""),
-        row.module_hint.as_deref().unwrap_or(""),
-        row.flat_text
+        row.module_hint.as_deref().unwrap_or("")
     )
     .to_ascii_lowercase();
 
@@ -754,4 +858,17 @@ fn is_obvious_system_row(row: &IndexedRow) -> bool {
     ];
 
     NEEDLES.iter().any(|needle| joined.contains(needle))
+}
+
+fn is_system_binary(binary: &str) -> bool {
+    let lower = binary.to_ascii_lowercase();
+    lower == "dyld"
+        || lower == "foundation"
+        || lower == "corefoundation"
+        || lower == "swiftui"
+        || lower.starts_with("libsystem_")
+        || lower.starts_with("libswift")
+        || lower.starts_with("libobjc")
+        || lower.starts_with("libdispatch")
+        || lower.starts_with("apple")
 }

@@ -19,7 +19,7 @@ pub enum Commands {
     /// Check Xcode/xctrace/cache/tmp prerequisites.
     Doctor {
         /// Output format.
-        #[arg(long, value_enum, default_value_t = OutputFormat::AiYaml)]
+        #[arg(long, value_enum, default_value_t = OutputFormat::AiCompact, hide = true)]
         format: OutputFormat,
     },
 
@@ -29,7 +29,7 @@ pub enum Commands {
         trace: PathBuf,
 
         /// Output format.
-        #[arg(long, value_enum, default_value_t = OutputFormat::AiYaml)]
+        #[arg(long, value_enum, default_value_t = OutputFormat::AiCompact, hide = true)]
         format: OutputFormat,
 
         /// Maximum schema rows to print.
@@ -38,6 +38,7 @@ pub enum Commands {
     },
 
     /// Build or refresh the local searchable index for useful tables.
+    #[command(hide = true)]
     Index {
         /// Path to an Instruments .trace bundle.
         trace: PathBuf,
@@ -55,11 +56,11 @@ pub enum Commands {
         force: bool,
 
         /// Output format.
-        #[arg(long, value_enum, default_value_t = OutputFormat::AiYaml)]
+        #[arg(long, value_enum, default_value_t = OutputFormat::AiCompact, hide = true)]
         format: OutputFormat,
 
         /// Safety cap for row extraction per table. Raw table XML is still stored.
-        #[arg(long, default_value_t = 200_000)]
+        #[arg(long, default_value_t = 10_000)]
         limit_rows_per_table: usize,
     },
 
@@ -68,9 +69,9 @@ pub enum Commands {
         /// Path to an Instruments .trace bundle.
         trace: PathBuf,
 
-        /// Analysis preset.
-        #[arg(long, value_enum, default_value_t = Preset::Cpu)]
-        preset: Preset,
+        /// Analysis preset. Omit to use the best view for the trace template; inspect prints exact commands.
+        #[arg(long, value_enum, hide_possible_values = true)]
+        preset: Option<Preset>,
 
         /// Run number to summarize, or "latest". Omit to summarize all indexed runs.
         #[arg(long)]
@@ -101,7 +102,7 @@ pub enum Commands {
         no_auto_index: bool,
 
         /// Output format.
-        #[arg(long, value_enum, default_value_t = OutputFormat::AiYaml)]
+        #[arg(long, value_enum, default_value_t = OutputFormat::AiCompact, hide = true)]
         format: OutputFormat,
     },
 
@@ -139,11 +140,12 @@ pub enum Commands {
         no_auto_index: bool,
 
         /// Output format.
-        #[arg(long, value_enum, default_value_t = OutputFormat::AiYaml)]
+        #[arg(long, value_enum, default_value_t = OutputFormat::AiCompact, hide = true)]
         format: OutputFormat,
     },
 
     /// Search indexed rows by symbol/module/thread/regex.
+    #[command(hide = true)]
     Find {
         /// Path to an Instruments .trace bundle.
         trace: PathBuf,
@@ -181,7 +183,7 @@ pub enum Commands {
         no_auto_index: bool,
 
         /// Output format.
-        #[arg(long, value_enum, default_value_t = OutputFormat::AiYaml)]
+        #[arg(long, value_enum, default_value_t = OutputFormat::AiCompact, hide = true)]
         format: OutputFormat,
     },
 
@@ -210,7 +212,7 @@ pub enum Commands {
         no_auto_index: bool,
 
         /// Output format.
-        #[arg(long, value_enum, default_value_t = OutputFormat::AiYaml)]
+        #[arg(long, value_enum, default_value_t = OutputFormat::AiCompact, hide = true)]
         format: OutputFormat,
     },
 
@@ -235,11 +237,12 @@ pub enum Commands {
         no_auto_index: bool,
 
         /// Output format.
-        #[arg(long, value_enum, default_value_t = OutputFormat::AiYaml)]
+        #[arg(long, value_enum, default_value_t = OutputFormat::AiCompact, hide = true)]
         format: OutputFormat,
     },
 
     /// Export a selected XPath through xctrace. Debug escape hatch; not recommended for AI loops.
+    #[command(hide = true)]
     Export {
         /// Path to an Instruments .trace bundle.
         trace: PathBuf,
@@ -254,8 +257,9 @@ pub enum Commands {
 #[serde(rename_all = "kebab-case")]
 pub enum OutputFormat {
     AiYaml,
+    /// Token-optimized structured output for agents. Keeps YAML shape but uses short keys.
+    AiCompact,
     Json,
-    Md,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum, Serialize)]
@@ -276,6 +280,15 @@ pub enum Preset {
     #[value(alias = "uikit")]
     Ui,
     Oslog,
+    File,
+    Network,
+    Gpu,
+    Audio,
+    Power,
+    Launch,
+    Concurrency,
+    Data,
+    Ai,
 }
 
 impl Preset {
@@ -294,6 +307,15 @@ impl Preset {
             Preset::ThreadState => "thread-state",
             Preset::Ui => "ui",
             Preset::Oslog => "oslog",
+            Preset::File => "file",
+            Preset::Network => "network",
+            Preset::Gpu => "gpu",
+            Preset::Audio => "audio",
+            Preset::Power => "power",
+            Preset::Launch => "launch",
+            Preset::Concurrency => "concurrency",
+            Preset::Data => "data",
+            Preset::Ai => "ai",
         }
     }
 
@@ -331,6 +353,9 @@ impl Preset {
                 "time profiler",
                 "sample",
                 "call tree",
+                "activity-monitor-process",
+                "sysmon-process",
+                "sysmon-system",
             ],
             Preset::CpuCounters => &[
                 "countermetric",
@@ -395,6 +420,8 @@ impl Preset {
                 "virtual-memory",
                 "memory",
                 "regions",
+                "activity-monitor-process",
+                "sysmon-process",
             ],
             Preset::Poi => &[
                 "global-poi-layout",
@@ -418,18 +445,76 @@ impl Preset {
                 "uikit",
                 "appkit",
                 "layout",
-                "render",
-                "display",
-                "draw",
-                "runloop",
-                "run-loop",
-                "main-thread",
-                "main thread",
                 "hitch",
                 "hitches",
                 "animation",
             ],
             Preset::Oslog => &["os-log", "signpost", "points-of-interest", "logging"],
+            Preset::File => &[
+                "file",
+                "filesystem",
+                "fssyscall",
+                "detectedfsantipatterns",
+                "rawvirtualfilesystemcalls",
+                "vnode",
+                "diskio",
+                "disk-io",
+                "filedescriptor",
+                "file-descriptor",
+            ],
+            Preset::Network => &["network", "socket", "tcp", "udp", "urlsession", "transport"],
+            Preset::Gpu => &[
+                "gpu",
+                "metal",
+                "shader",
+                "graphics",
+                "ane-",
+                "mps-",
+                "encoder",
+                "command-buffer",
+            ],
+            Preset::Audio => &["audio", "hal-io", "avaudio", "coreaudio"],
+            Preset::Power => &["power", "battery", "watt", "voltage", "current"],
+            Preset::Launch => &[
+                "app-launch",
+                "launch-time",
+                "dyld-activity",
+                "initialization",
+            ],
+            Preset::Concurrency => &[
+                "swifttask",
+                "swiftactor",
+                "swiftconcurrecy",
+                "swiftconcurrency",
+                "gcd-perf",
+                "dispatch",
+            ],
+            Preset::Data => &[
+                "core-data",
+                "coredata",
+                "data-persistence",
+                "sqlite",
+                "fetch",
+                "fault",
+                "save",
+            ],
+            Preset::Ai => &[
+                "foundation-model",
+                "foundationmodels",
+                "modelloadingtable",
+                "modelinferencetable",
+                "fmeventtable",
+                "instructionstable",
+                "tooltable",
+                "inference",
+                "core-ai",
+                "coreai",
+                "ane-",
+                "mps-",
+                "llm",
+                "sessiontable",
+                "requesttable",
+            ],
         }
     }
 
@@ -447,6 +532,15 @@ impl Preset {
             Preset::Hangs,
             Preset::Health,
             Preset::Oslog,
+            Preset::File,
+            Preset::Network,
+            Preset::Gpu,
+            Preset::Audio,
+            Preset::Power,
+            Preset::Launch,
+            Preset::Concurrency,
+            Preset::Data,
+            Preset::Ai,
         ]
     }
 }

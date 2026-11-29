@@ -41,3 +41,19 @@ tmp/
 .DS_Store
 ._*
 Thumbs.db
+
+# Generated local Instruments fixtures
+fixtures/PerfProbe
+
+# Generated template matrix recordings and reports
+fixtures/template-matrix/
+fixtures/UiProbe
+fixtures/UiProbe.app/
+fixtures/AudioProbe
+fixtures/CoreDataProbe
+fixtures/CoreAIProbe
+fixtures/FoundationModelsProbe
+fixtures/MetalGameProbe
+fixtures/CoreAIProbe.mlmodelc/
+
+fixtures/LeakProbe

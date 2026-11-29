@@ -1,42 +1,17 @@
 # aitrace
 
-`aitrace` is an AI-friendly command-line analyzer for Apple Instruments `.trace`
-bundles. It keeps raw `xctrace` XML out of the model context by turning a trace
-into a local searchable cache, then printing small deterministic summaries with
-evidence IDs.
-
-The design goal is not “XML to Markdown”. The design goal is:
+`aitrace` is an AI-first analyzer for Apple Instruments `.trace` bundles. It keeps noisy `xctrace` XML out of the model context, builds a local SQLite evidence cache, and prints compact deterministic output that agents can act on directly.
 
 ```text
-.trace bundle
-  -> xctrace export
-  -> local SQLite + compressed raw evidence
-  -> tiny AI-budget summary
-  -> drill/raw only when the AI needs exact proof
+.trace -> local compressed evidence cache -> compact diagnosis -> drill/raw only for proof
 ```
 
-## Status
-
-This repository contains the first CLI version:
-
-- `aitrace doctor`
-- `aitrace diagnose`
-- `aitrace inspect`
-- `aitrace index`
-- `aitrace summary --preset animation|cpu|cpu-counters|thread-state|ui|poi|diagnostics|energy|hangs|health|memory|oslog`
-- `aitrace find`
-- `aitrace drill`
-- `aitrace raw`
-- `aitrace export` as a debug escape hatch
-
-MCP is intentionally left for a later version.
+The parser is schema-column aware: it uses each exported table's column mnemonics rather than raw XML engineering types, so repeated types such as bytes in/out, packet directions, actor/task fields, and file arguments remain distinct. Domain views cover CPU, memory, animation/SwiftUI, diagnostics/thread state, file, network, GPU/Metal/Core AI, audio, power, launch, Swift Concurrency, Core Data, logging, energy, hangs, and points of interest; unknown future schemas still fall back to deterministic generic rows.
 
 ## Requirements
 
 - macOS
 - Xcode command line tools with `xcrun xctrace`
-
-Check your machine:
 
 ```bash
 aitrace doctor
@@ -44,179 +19,87 @@ aitrace doctor
 
 ## Install
 
-Install the latest prebuilt macOS binary from GitHub Releases:
-
 ```bash
 curl -fsSL https://raw.githubusercontent.com/yuzeguitarist/aitrace/main/install.sh | bash
 ```
 
-The script detects Apple Silicon vs Intel Mac, downloads the matching release
-asset, verifies its checksum when available, and installs `aitrace` into a local
-bin directory. No Rust toolchain or repository clone is required.
+The installer selects the Apple Silicon or Intel release binary, verifies the checksum when available, and installs `aitrace` into a local bin directory.
 
-## Quick start
+## Use
 
-Start with a local `.trace` bundle in the current folder, for example
-`Deck.trace`.
-
-Preferred AI one-shot command:
+Normally an agent only needs this happy path:
 
 ```bash
-aitrace diagnose Deck.trace --target Deck --repo . --budget 1800
+aitrace summary Deck.trace --run latest
+aitrace diagnose Deck.trace --target Deck --repo .
 ```
 
-`diagnose` defaults to `--run latest` so a giant multi-run trace does not
-silently index every run. It prints compact RCA lines only:
-
-- `rca`: likely root cause in one or two lines
-- `top`: top CPU hotspots
-- `main`: main-thread CPU hotspots
-- `swift`: async/closure/MainActor hints when present
-- `src`: best-effort Swift source file/line hints when `--repo` is provided
-- `ev`: evidence IDs for drill-down
-
-Inspect a trace without exporting giant XML into the AI context:
+Then copy the `next` command block from the output. The first line assigns `TRACE`; the following drill command uses it:
 
 ```bash
-aitrace inspect Deck.trace --format ai-yaml
+TRACE=Deck.trace
+aitrace drill $TRACE c:1:14:6 --budget 1000
 ```
 
-`summary`, `find`, `drill`, and `raw` auto-build the cache when needed. Use
-targeted summaries for follow-up:
+Use `raw` only when exact nearby evidence is required:
 
 ```bash
-aitrace summary Deck.trace --preset cpu --target Deck --run latest --budget 1200
+aitrace raw Deck.trace c:1:14:6 --context 4 --budget 2500
 ```
 
-For Energy Organizer / Activity Monitor style traces:
+`summary` auto-selects the best view for the Instruments template; use `inspect` only when you need alternatives or schema details:
 
 ```bash
-aitrace summary Deck.trace --preset energy --target Deck --run latest --budget 1600
+aitrace inspect Deck.trace
+aitrace summary Deck.trace --preset memory --target Deck --run latest
 ```
 
-For Animation Hitches / UI responsiveness traces:
+The index is automatic. Do not run `index`, `find`, or `export` in the normal AI loop; they are hidden advanced/debug commands.
 
-```bash
-aitrace summary Deck.trace --preset animation --target Deck --run latest --budget 1200
-aitrace summary Deck.trace --preset ui --target Deck --run latest --budget 1200
-aitrace summary Deck.trace --preset health --target Deck --run latest --budget 1200
-```
+## Agent instructions
 
-For CPU Bottlenecks templates that contain CPU Counters, Time Profiler, Thread
-State Trace, and Points of Interest, use separate compact summaries instead of
-one giant mixed export:
-
-```bash
-aitrace summary Deck.trace --preset cpu --target Deck --run latest --budget 1200
-aitrace summary Deck.trace --preset cpu-counters --target Deck --run latest --budget 1200
-aitrace summary Deck.trace --preset thread-state --target Deck --run latest --budget 1200
-aitrace summary Deck.trace --preset poi --target Deck --run latest --budget 1200
-```
-
-For Allocations / VM Tracker traces:
-
-```bash
-aitrace summary Memory.trace --preset memory --target Deck --run latest --budget 1200
-```
-
-For mixed system/runtime traces that contain GCD, syscall, thread-state,
-runloop, region-of-interest, or narrative tables:
-
-```bash
-aitrace summary Deck.trace --preset diagnostics --target Deck --run latest --budget 1600
-```
-
-Drill into a finding:
-
-```bash
-aitrace drill Deck.trace cpu.hotspot.1 --preset cpu --depth 8 --budget 1000
-```
-
-Print bounded raw evidence only when necessary:
-
-```bash
-aitrace raw Deck.trace ev:cpu:run1:table53:row4428 --context 4 --budget 4000
-```
-
-## AI agent usage rule
-
-Put this in `AGENTS.md` / project instructions for Codex, Claude Code, Cursor,
-or other terminal-using agents:
+Put this in `AGENTS.md` or equivalent project instructions:
 
 ```md
 When analyzing Apple Instruments `.trace` bundles:
 
-1. Do not run `xcrun xctrace` directly, and do not paste exported XML into the
-   model context.
-2. If the environment is unknown, run `aitrace doctor` first.
-3. Start with `aitrace diagnose TRACE.trace --target APP --repo . --budget 1800`.
-   `diagnose` defaults to `--run latest`; use `--run all` only when explicitly
-   needed.
-4. If the trace contents are unknown, run
-   `aitrace inspect TRACE.trace --format ai-yaml`.
-5. Use targeted follow-up summaries, usually with `--run latest`:
-   - `aitrace summary TRACE.trace --preset cpu --target APP --run latest --budget 1200`
-   - `aitrace summary TRACE.trace --preset animation --target APP --run latest --budget 1200`
-   - `aitrace summary TRACE.trace --preset ui --target APP --run latest --budget 1200`
-   - `aitrace summary TRACE.trace --preset cpu-counters --target APP --run latest --budget 1200`
-   - `aitrace summary TRACE.trace --preset thread-state --target APP --run latest --budget 1200`
-   - `aitrace summary TRACE.trace --preset poi --target APP --run latest --budget 1200`
-   - `aitrace summary TRACE.trace --preset diagnostics --target APP --run latest --budget 1600`
-   - `aitrace summary TRACE.trace --preset energy --target APP --run latest --budget 1600`
-   - `aitrace summary TRACE.trace --preset hangs --target APP --run latest --budget 1200`
-   - `aitrace summary TRACE.trace --preset health --target APP --run latest --budget 1200`
-   - `aitrace summary TRACE.trace --preset memory --target APP --run latest --budget 1200`
-6. Use `aitrace find`, `aitrace drill`, and `aitrace raw` only with symbols,
-   finding IDs, or evidence IDs produced by `aitrace`.
-7. Use `aitrace export` only for parser debugging, never as the normal AI loop.
+1. Never run `xcrun xctrace` directly and never paste exported XML into the model.
+2. If the machine setup is unknown, run `aitrace doctor`.
+3. Start with `aitrace summary TRACE.trace --run latest`; it auto-selects the best view. Run `inspect` only if output is empty or you need another view.
+4. For CPU/performance analysis, run `aitrace diagnose TRACE.trace --target APP --repo .` after summary.
+5. Copy the whole `next` command block exactly, including its `TRACE=...` assignment; evidence IDs in those commands are already concrete.
+6. Evidence IDs such as `c:1:14:6` are opaque copyable tokens. Do not parse or invent them.
+7. Use `drill` for aggregated hotspot context. Use `raw` only when exact row/XML evidence is necessary.
 ```
+
+## Compact output contract
+
+Compact AI output is the default. It is YAML-compatible, but uses compact evidence IDs, repeated-field elimination, self-describing pipe tables, and copyable command blocks. The compression is semantic: repeated values are stated once, while exact evidence remains available through `drill`/`raw`.
+
+Important fields use readable names: `trace`, `template`, `preset`, `run`, `coverage`, `findings`, and `next`. Coverage is inline, for example:
+
+```text
+coverage: rows=5423 shown=8 budget=1200 system_rows=hidden
+```
+
+Finding lists are pipe tables. Uniform values are hoisted into metadata lines such as `schema=time-profile` or `thread=main`; the header names the remaining columns (`severity|title|score|ms|evidence|detail`). Columns that merely duplicate another visible value are omitted, escaped pipes are written as `\|`, and `evidence` remains the exact opaque token for `drill`/`raw`.
+
+Inspect schema tables use `run|tables|schema` (plus `name` when present). Repeated table indexes are compressed as comma lists/ranges such as `14,16-18`; no information is lost because every original index remains visible.
+
+Evidence IDs are positional and preset-coded: `c:1:14:6` means CPU preset, run 1, table 14, row 6. Treat them as opaque. Legacy IDs such as `ev:cpu:run1:table14:row6` remain accepted as input.
+
 
 ## Cache
 
-By default, caches live at:
-
-```text
-~/Library/Caches/aitrace
-```
-
-If that directory is not writable in a sandboxed AI runner, `aitrace` falls back
-to `${TMPDIR}/aitrace-cache`.
-
-Override with:
+Caches live in `~/Library/Caches/aitrace` by default, falling back to `${TMPDIR}/aitrace-cache` when necessary.
 
 ```bash
 export AITRACE_CACHE_DIR="$HOME/aitrace-cache"
 ```
 
-The cache key includes trace metadata, parser version, and the detected
-`xctrace` version. Rebuild explicitly:
-
-```bash
-aitrace index Deck.trace --force
-```
-
-## Output contract
-
-In AI mode (`--format ai-yaml`, the default):
-
-- stdout contains only structured result data
-- `inspect` uses short schema keys (`r`, `i`, `s`, `n`) by default
-- `diagnose` intentionally uses short keys and line strings to minimize tokens
-- `xctrace` stderr is compacted into normalized errors
-- full XML is never printed by `summary`/`find`/`drill`
-- every summary finding contains an `evidence` ID
-- every finding includes a suggested next command
-- `raw` output is budget-limited
+The cache key includes trace content metadata, parser version, and `xctrace` version.
 
 ## Development
-
-Build from source:
-
-```bash
-cargo install --path .
-```
-
-Run checks:
 
 ```bash
 cargo fmt
@@ -224,25 +107,32 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-## Release
-
-Create and push a version tag:
+Generate local Instruments fixtures on macOS:
 
 ```bash
-git tag v0.2.0
-git push origin v0.2.0
+./scripts/generate-fixtures.sh
 ```
 
-GitHub Actions builds precompiled macOS binaries for Apple Silicon and Intel,
-then uploads these assets to the GitHub Release:
+This compiles `fixtures/PerfProbe.swift` and records a real Time Profiler trace with `xctrace`. Set `AITRACE_FIXTURE_SYSTEM=1` to also record a large optional System Trace fixture. Generated `.trace` bundles and binaries are intentionally not committed.
 
-- `aitrace-aarch64-apple-darwin.tar.gz`
-- `aitrace-x86_64-apple-darwin.tar.gz`
+For a broader local compatibility matrix:
 
-The parser indexes useful schemas selected from `xctrace export --toc`, stores
-raw table/row evidence compressed, and includes compact schema-aware summaries
-for Time Profiler, CPU counters, thread state, points of interest, and
-Allocations / VM Tracker statistics.
+```bash
+python3 scripts/record-template-matrix.py
+python3 scripts/record-template-matrix.py swiftui animation-hitches app-launch  # selected rebuild
+python3 scripts/validate-template-matrix.py                                    # end-to-end summary/drill/raw matrix
+```
+
+This attempts every macOS-visible Instruments template, saves local traces/logs/inspect output under the ignored `fixtures/template-matrix/` directory, and writes `report.json`. Some templates are expectedly unsupported or incomplete in a macOS VM (for example Power Profiler, Processor Trace, RealityKit, hardware CPU counters, and allocation-family recording hangs); `aitrace` surfaces their embedded run-issue messages instead of failing silently. The matrix still exercises their inspect/error path, while supported templates are validated through summary, drill, and raw evidence.
+
+## Release
+
+```bash
+git tag v0.3.0
+git push origin v0.3.0
+```
+
+GitHub Actions builds precompiled macOS binaries for Apple Silicon and Intel.
 
 ## License
 

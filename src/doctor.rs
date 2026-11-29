@@ -10,7 +10,6 @@ struct DoctorOutput {
     kind: &'static str,
     status: &'static str,
     checks: Vec<Check>,
-    supported_presets: Vec<&'static str>,
     notes: Vec<String>,
 }
 
@@ -75,20 +74,7 @@ pub fn run(format: OutputFormat) -> Result<()> {
             "ok"
         },
         checks,
-        supported_presets: vec![
-            "overview",
-            "cpu",
-            "cpu-counters",
-            "thread-state",
-            "poi",
-            "diagnostics",
-            "energy",
-            "hangs",
-            "memory",
-            "oslog",
-        ],
         notes: vec![
-            "stdout is reserved for structured results; xctrace noise is compacted into normalized errors".to_string(),
             "set AITRACE_CACHE_DIR to override the default macOS cache directory".to_string(),
         ],
     };

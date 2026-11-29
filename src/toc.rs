@@ -3,7 +3,6 @@ use quick_xml::events::BytesStart;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use serde::Serialize;
-use std::borrow::Cow;
 use std::io::Cursor;
 
 #[derive(Debug, Clone, Serialize)]
@@ -33,6 +32,7 @@ pub struct SchemaRef {
 pub struct Toc {
     pub runs: Vec<RunRef>,
     pub schemas: Vec<SchemaRef>,
+    pub template_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -55,7 +55,7 @@ pub fn parse_toc(xml: &[u8]) -> Result<Toc> {
     reader.config_mut().trim_text(true);
 
     let mut buf = Vec::new();
-    let mut runs = Vec::new();
+    let mut runs = Vec::<RunRef>::new();
     let mut schemas = Vec::new();
 
     let mut current_run = "1".to_string();
@@ -63,9 +63,37 @@ pub fn parse_toc(xml: &[u8]) -> Result<Toc> {
     let mut track_index = 0usize;
     let mut table_stack: Vec<TableContext> = Vec::new();
     let mut track_stack: Vec<TrackContext> = Vec::new();
+    let mut in_template_name = false;
+    let mut in_target = false;
+    let mut template_name = String::new();
 
     loop {
         match reader.read_event_into(&mut buf)? {
+            Event::Start(e) if e.name().as_ref() == b"target" => {
+                in_target = true;
+            }
+            Event::End(e) if e.name().as_ref() == b"target" => {
+                in_target = false;
+            }
+            Event::Empty(e) if in_target && e.name().as_ref() == b"process" => {
+                if let Some(run) = runs.last_mut() {
+                    if run.target_name.is_none() {
+                        run.target_name = attr(&e, b"name");
+                    }
+                    if run.target_pid.is_none() {
+                        run.target_pid = attr(&e, b"pid");
+                    }
+                }
+            }
+            Event::Start(e) if e.name().as_ref() == b"template-name" => {
+                in_template_name = true;
+            }
+            Event::End(e) if e.name().as_ref() == b"template-name" => {
+                in_template_name = false;
+            }
+            Event::Text(e) if in_template_name => {
+                template_name.push_str(String::from_utf8_lossy(e.as_ref()).trim());
+            }
             Event::Start(e) if e.name().as_ref() == b"run" => {
                 table_index = 0;
                 track_index = 0;
@@ -213,23 +241,27 @@ pub fn parse_toc(xml: &[u8]) -> Result<Toc> {
         a.run == b.run && a.table_index == b.table_index && a.schema_name == b.schema_name
     });
 
-    Ok(Toc { runs, schemas })
+    Ok(Toc {
+        runs,
+        schemas,
+        template_name: (!template_name.is_empty()).then_some(template_name),
+    })
 }
 
 pub fn xpath_for(run: &str, table_index: usize, schema: Option<&str>) -> String {
     if let Some(schema) = schema {
         if !schema.is_empty() {
             return format!(
-                "/trace-toc/run[@number='{}']/data/table[@schema='{}']",
-                escape_xpath(run),
-                escape_xpath(schema)
+                "/trace-toc/run[@number={}]/data/table[@schema={}]",
+                xpath_literal(run),
+                xpath_literal(schema)
             );
         }
     }
 
     format!(
-        "/trace-toc/run[@number='{}']/data/table[{}]",
-        escape_xpath(run),
+        "/trace-toc/run[@number={}]/data/table[{}]",
+        xpath_literal(run),
         table_index
     )
 }
@@ -244,10 +276,10 @@ fn synthetic_detail_schema(track_name: &str, detail_name: &str) -> String {
 
 fn track_detail_xpath(run: &str, track_name: &str, detail_name: &str) -> String {
     format!(
-        "/trace-toc/run[@number='{}']/tracks/track[@name='{}']/details/detail[@name='{}']",
-        escape_xpath(run),
-        escape_xpath(track_name),
-        escape_xpath(detail_name)
+        "/trace-toc/run[@number={}]/tracks/track[@name={}]/details/detail[@name={}]",
+        xpath_literal(run),
+        xpath_literal(track_name),
+        xpath_literal(detail_name)
     )
 }
 
@@ -266,18 +298,34 @@ fn slug(value: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-fn escape_xpath(input: &str) -> Cow<'_, str> {
-    if input.contains('\'') {
-        Cow::Owned(input.replace('\'', "&apos;"))
-    } else {
-        Cow::Borrowed(input)
+fn xpath_literal(input: &str) -> String {
+    if !input.contains('\'') {
+        return format!("'{}'", input);
     }
+    if !input.contains('"') {
+        return format!("\"{}\"", input);
+    }
+
+    let mut parts = Vec::new();
+    for (index, part) in input.split('\'').enumerate() {
+        if index > 0 {
+            parts.push("\"'\"".to_string());
+        }
+        if !part.is_empty() {
+            parts.push(format!("'{}'", part));
+        }
+    }
+    format!("concat({})", parts.join(","))
 }
 
 fn attr(e: &BytesStart<'_>, key: &[u8]) -> Option<String> {
     for attr in e.attributes().with_checks(false).flatten() {
         if attr.key.as_ref() == key {
-            return Some(String::from_utf8_lossy(attr.value.as_ref()).into_owned());
+            return Some(
+                attr.unescape_value()
+                    .map(|value| value.into_owned())
+                    .unwrap_or_else(|_| String::from_utf8_lossy(attr.value.as_ref()).into_owned()),
+            );
         }
     }
     None
@@ -333,5 +381,16 @@ mod tests {
         let toc = parse_toc(xml).unwrap();
         assert_eq!(toc.schemas[0].schema_name, "allocations.statistics");
         assert!(toc.schemas[0].suggested_xpath.contains("Allocations"));
+    }
+
+    #[test]
+    fn xpath_literals_handle_quotes() {
+        assert_eq!(
+            xpath_for("1", 1, Some("user's-schema")),
+            "/trace-toc/run[@number='1']/data/table[@schema=\"user's-schema\"]"
+        );
+        let both = xpath_literal("a'b\"c");
+        assert!(both.starts_with("concat("));
+        assert!(both.contains("\"'\""));
     }
 }

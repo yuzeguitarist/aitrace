@@ -1,6 +1,6 @@
 [package]
 name = "aitrace"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 authors = ["Yuze Pan"]
 description = "AI-friendly CLI analyzer for Apple Instruments .trace bundles"
@@ -19,6 +19,7 @@ serde_json = "1"
 serde_yaml = "0.9"
 tempfile = "3"
 zstd = "0.13"
+memchr = "2"
 
 [profile.release]
 codegen-units = 1

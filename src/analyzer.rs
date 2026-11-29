@@ -622,6 +622,17 @@ pub fn diagnose(
         .map(|agg| compact_cpu_line(agg, repo.as_deref(), true))
         .collect::<Result<Vec<_>>>()?;
     main.retain(|line| !top.contains(line));
+    dedupe_lines_by_evidence(&mut top);
+    let top_evidence = top
+        .iter()
+        .filter_map(|line| evidence_from_line(line))
+        .collect::<BTreeSet<_>>();
+    main.retain(|line| {
+        evidence_from_line(line)
+            .map(|evidence| !top_evidence.contains(&evidence))
+            .unwrap_or(true)
+    });
+    dedupe_lines_by_evidence(&mut main);
     let mut swift = swift_signal_lines(&aggs, limit.clamp(2, 6));
     let prior_evidence = top
         .iter()
@@ -5097,6 +5108,15 @@ fn trim_diagnose_to_budget(output: &mut DiagnoseOutput, budget: usize, format: O
             break;
         }
     }
+}
+
+fn dedupe_lines_by_evidence(lines: &mut Vec<String>) {
+    let mut seen = BTreeSet::new();
+    lines.retain(|line| {
+        evidence_from_line(line)
+            .map(|evidence| seen.insert(evidence))
+            .unwrap_or(true)
+    });
 }
 
 fn evidence_from_line(line: &str) -> Option<String> {

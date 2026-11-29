@@ -27,6 +27,7 @@ COREAI_PROBE = FIXTURES / "CoreAIProbe"
 COREAI_MODELC = FIXTURES / "CoreAIProbe.mlmodelc"
 FOUNDATION_PROBE = FIXTURES / "FoundationModelsProbe"
 METAL_GAME_PROBE = FIXTURES / "MetalGameProbe"
+LEAK_PROBE = FIXTURES / "LeakProbe"
 AITRACE = ROOT / "target" / "debug" / "aitrace"
 
 TEMPLATES = [
@@ -173,6 +174,19 @@ def main() -> None:
         ],
         check=True,
     )
+    subprocess.run(
+        [
+            "swiftc",
+            "-O",
+            "-swift-version",
+            "5",
+            "-o",
+            str(LEAK_PROBE),
+            str(FIXTURES / "LeakProbe.swift"),
+            str(FIXTURES / "leak_helper.c"),
+        ],
+        check=True,
+    )
     shutil.rmtree(COREAI_MODELC, ignore_errors=True)
     subprocess.run(
         [
@@ -185,7 +199,7 @@ def main() -> None:
         check=True,
         stdout=subprocess.DEVNULL,
     )
-    for binary in [PROBE, UI_BINARY, AUDIO_PROBE, COREDATA_PROBE, COREAI_PROBE, FOUNDATION_PROBE, METAL_GAME_PROBE]:
+    for binary in [PROBE, UI_BINARY, AUDIO_PROBE, COREDATA_PROBE, COREAI_PROBE, FOUNDATION_PROBE, METAL_GAME_PROBE, LEAK_PROBE]:
         subprocess.run(
             [
                 "codesign",
@@ -255,6 +269,8 @@ def main() -> None:
             probe = COREAI_PROBE
         elif template == "Foundation Models":
             probe = FOUNDATION_PROBE
+        elif template == "Leaks":
+            probe = LEAK_PROBE
         elif template == "Game Performance Overview":
             probe = METAL_GAME_PROBE
         elif template in ui_templates:
@@ -265,8 +281,8 @@ def main() -> None:
         if template == "Game Performance Overview":
             cmd[cmd.index("2s")] = "4s"
         elif template == "Leaks":
-            cmd[cmd.index("2s")] = "8s"
-            cmd[cmd.index("2.5")] = "8.5"
+            cmd[cmd.index("2s")] = "12s"
+            cmd[cmd.index("2.5")] = "12.5"
         if template == "Core AI" and COREAI_MODELC.is_dir():
             cmd.extend([str(COREAI_MODELC), "gpu"])
         started = time.time()

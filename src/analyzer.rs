@@ -2832,9 +2832,9 @@ fn leak_finding(
     excerpt_budget: usize,
 ) -> Finding {
     let title = if agg.frame == "unknown" || agg.frame == agg.object {
-        agg.object.clone()
+        format!("{} leak", agg.object)
     } else {
-        format!("{} leaks {}", agg.frame, agg.object)
+        format!("{} leak in {}", agg.object, agg.frame)
     };
     let target_match = target.is_some_and(|target| {
         agg.library.eq_ignore_ascii_case(target) || agg.frame.contains(target)

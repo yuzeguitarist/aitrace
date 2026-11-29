@@ -111,12 +111,68 @@ pub fn trace_fingerprint(trace: &Path, xctrace_version: &str) -> Result<String> 
 pub fn db_path_for(trace: &Path, xctrace_version: &str) -> Result<CacheInfo> {
     let fingerprint = trace_fingerprint(trace, xctrace_version)?;
     let dir = ensure_cache_dir()?;
-    let db_path = dir.join(format!("{}.db", fingerprint));
+    let path_key = trace_path_key(trace);
+    let db_path = dir.join(format!("{path_key}-{fingerprint}.db"));
+    migrate_legacy_db(&dir, &fingerprint, &db_path);
+    remove_stale_trace_dbs(&dir, &path_key, &db_path);
     Ok(CacheInfo {
         trace_fingerprint: fingerprint,
         cache_dir: dir.display().to_string(),
         db_path: db_path.display().to_string(),
     })
+}
+
+fn trace_path_key(trace: &Path) -> String {
+    let path = fs::canonicalize(trace).unwrap_or_else(|_| trace.to_path_buf());
+    blake3::hash(path.to_string_lossy().as_bytes())
+        .to_hex()
+        .chars()
+        .take(16)
+        .collect()
+}
+
+fn migrate_legacy_db(dir: &Path, fingerprint: &str, db_path: &Path) {
+    if db_path.exists() {
+        return;
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let legacy = dir.join(format!("{fingerprint}.db{suffix}"));
+        let modern = dir.join(format!(
+            "{}.db{suffix}",
+            db_path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or_default()
+        ));
+        if legacy.exists() {
+            let _ = fs::rename(legacy, modern);
+        }
+    }
+}
+
+fn remove_stale_trace_dbs(dir: &Path, path_key: &str, current: &Path) {
+    let current_name = current.file_name().and_then(|name| name.to_str());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(&format!("{path_key}-")) || Some(name) == current_name {
+            continue;
+        }
+        if !(name.ends_with(".db") || name.ends_with(".db-wal") || name.ends_with(".db-shm")) {
+            continue;
+        }
+        let is_current_sidecar = current_name.is_some_and(|current| {
+            name.strip_suffix("-wal") == Some(current) || name.strip_suffix("-shm") == Some(current)
+        });
+        if !is_current_sidecar {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn fingerprint_path(root: &Path, path: &Path, hasher: &mut Hasher) -> Result<()> {

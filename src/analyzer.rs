@@ -417,8 +417,17 @@ pub fn summary(
     let indexed_rows = cache::row_count_scoped(&conn, Some(preset), resolved_run.as_deref())?;
     let empty = findings.is_empty();
     let note = if empty && indexed_rows == 0 {
-        "no rows captured for this preset; run inspect and choose another available view"
-            .to_string()
+        let mut note = match preset {
+            Preset::Ai => "no Core AI hardware rows captured; workload may be CPU-only or ANE/GPU AI instrumentation unsupported".to_string(),
+            Preset::Audio => "no audio rows captured; this machine may have no active audio device/stream".to_string(),
+            Preset::Ui => "no UI/SwiftUI rows captured; workload or Instruments UI instrumentation produced no data".to_string(),
+            _ => "no rows captured for this preset; run inspect and choose another available view".to_string(),
+        };
+        let issues = xctrace::run_issue_messages(&trace);
+        if !issues.is_empty() {
+            note.push_str(&format!("; run issues: {}", issues.join(" | ")));
+        }
+        note
     } else if empty {
         "rows exist but filters hid them; retry without target/thread or inspect other views"
             .to_string()
@@ -1454,7 +1463,8 @@ fn is_primary_network_schema(schema_name: &str) -> bool {
 
 fn is_primary_gpu_schema(schema_name: &str) -> bool {
     let name = schema_name.to_ascii_lowercase();
-    name.contains("command-buffer-completed")
+    name.contains("metal-perf-overview-")
+        || name.contains("command-buffer-completed")
         || name.contains("command-buffer-submissions")
         || name.contains("gpu-intervals")
         || name.contains("gpu-state-intervals")

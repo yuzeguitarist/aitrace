@@ -60,7 +60,7 @@ def main() -> None:
         if inspect["rc"] != 0:
             item["error"] = (inspect["stderr"] or inspect["stdout"]).strip()[:300]
             report.append(item)
-            print(f"{trace.stem}: inspect failed")
+            print(f"{trace.stem}: inspect failed", flush=True)
             continue
 
         preset = first_preset(inspect["stdout"])
@@ -104,7 +104,8 @@ def main() -> None:
                 item["drill"] = {"rc": drill["rc"], "seconds": drill["seconds"], "bytes": len(drill["stdout"])}
                 item["raw"] = {"rc": raw["rc"], "seconds": raw["seconds"], "bytes": len(raw["stdout"]), "kind": re.search(r"rk: (\w+)", raw["stdout"]).group(1) if re.search(r"rk: (\w+)", raw["stdout"]) else None}
         report.append(item)
-        print(f"{trace.stem}: {item.get('summary', {}).get('rc')} rows={item.get('summary', {}).get('indexed_rows')} findings={item.get('summary', {}).get('findings')}")
+        (MATRIX / "validation-report.json").write_text(json.dumps(report, indent=2))
+        print(f"{trace.stem}: {item.get('summary', {}).get('rc')} rows={item.get('summary', {}).get('indexed_rows')} findings={item.get('summary', {}).get('findings')}", flush=True)
 
     (MATRIX / "validation-report.json").write_text(json.dumps(report, indent=2))
 

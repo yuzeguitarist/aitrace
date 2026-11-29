@@ -450,6 +450,23 @@ pub fn summary(
         })
         .collect::<Vec<_>>();
     if empty {
+        match preset {
+            Preset::Ai => {
+                next_commands.push(format!(
+                    "aitrace summary {} --preset gpu --run latest --budget 1200",
+                    shell_quote(&trace)
+                ));
+                next_commands.push(format!(
+                    "aitrace summary {} --preset cpu --run latest --budget 1200",
+                    shell_quote(&trace)
+                ));
+            }
+            Preset::Ui => next_commands.push(format!(
+                "aitrace summary {} --preset animation --run latest --budget 1200",
+                shell_quote(&trace)
+            )),
+            _ => {}
+        }
         next_commands.push(format!("aitrace inspect {}", shell_quote(&trace)));
     }
     let mut output = SummaryOutput {
@@ -2851,15 +2868,7 @@ fn event_descriptor(preset: Preset, row: &IndexedRow) -> Option<EventDescriptor>
             Some(EventDescriptor {
                 key: format!("{}|{}|{}", op, caller, process.as_deref().unwrap_or("")),
                 title,
-                detail: format!(
-                    "op={}{}",
-                    op,
-                    if caller.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" caller={caller}")
-                    }
-                ),
+                detail: String::new(),
                 module: process,
             })
         }
@@ -2888,11 +2897,7 @@ fn event_descriptor(preset: Preset, row: &IndexedRow) -> Option<EventDescriptor>
                 } else {
                     op.clone()
                 },
-                detail: if known {
-                    format!("op={op} entity={entity}")
-                } else {
-                    format!("op={op}")
-                },
+                detail: String::new(),
                 module: process_hint(&row.flat_text),
             })
         }
@@ -2916,20 +2921,20 @@ fn event_descriptor(preset: Preset, row: &IndexedRow) -> Option<EventDescriptor>
                     conn.clone()
                 }
             });
+            let mut detail = String::new();
+            if process.is_some() && !conn.is_empty() {
+                detail.push_str(&format!("conn={}", output::truncate_chars(&conn, 90)));
+            }
+            if let Some(rtt) = first_attr(&row.flat_text, &["avg-round-trip", "average-rtt"]) {
+                if !detail.is_empty() {
+                    detail.push(' ');
+                }
+                detail.push_str(&format!("rtt={rtt}"));
+            }
             Some(EventDescriptor {
                 key: format!("{}|{}", row.schema_name, serial),
                 title,
-                detail: format!(
-                    "conn={}{}{}",
-                    output::truncate_chars(&conn, 90),
-                    process
-                        .as_ref()
-                        .map(|process| format!(" proc={process}"))
-                        .unwrap_or_default(),
-                    first_attr(&row.flat_text, &["avg-round-trip", "average-rtt"])
-                        .map(|rtt| format!(" rtt={rtt}"))
-                        .unwrap_or_default()
-                ),
+                detail,
                 module: first_attr(&row.flat_text, &["interface", "network-protocol"]),
             })
         }
@@ -2947,7 +2952,7 @@ fn event_descriptor(preset: Preset, row: &IndexedRow) -> Option<EventDescriptor>
                         process.as_deref().unwrap_or("")
                     ),
                     title: metric.clone(),
-                    detail: format!("metric={metric}"),
+                    detail: String::new(),
                     module: process,
                 });
             }
@@ -2989,11 +2994,7 @@ fn event_descriptor(preset: Preset, row: &IndexedRow) -> Option<EventDescriptor>
                     process.as_deref().unwrap_or("")
                 ),
                 title,
-                detail: format!(
-                    "driver={} event={}",
-                    output::truncate_chars(&driver, 42),
-                    event
-                ),
+                detail: String::new(),
                 module: process,
             })
         }
@@ -3010,7 +3011,7 @@ fn event_descriptor(preset: Preset, row: &IndexedRow) -> Option<EventDescriptor>
             Some(EventDescriptor {
                 key: format!("{ty}|{sub}|{cat}|{fmt}"),
                 title: format!("{sub}/{cat} {ty}"),
-                detail: format!("type={ty} sub={sub} cat={cat}"),
+                detail: String::new(),
                 module: Some(sub),
             })
         }
@@ -3079,7 +3080,7 @@ fn gpu_overview_avg_ms(agg: &EventAgg) -> f64 {
 }
 
 fn gpu_overview_additive_metric(agg: &EventAgg) -> bool {
-    agg.detail.to_ascii_lowercase().contains("skipped frames")
+    agg.title.to_ascii_lowercase().contains("skipped frames")
 }
 
 fn event_agg_score(preset: Preset, agg: &EventAgg) -> f64 {
@@ -3154,7 +3155,7 @@ fn event_severity(preset: Preset, agg: &EventAgg) -> &'static str {
         && agg.first_schema.starts_with("metal-perf-overview-")
         && gpu_overview_duration_schema(&agg.first_schema)
     {
-        let metric = agg.detail.to_ascii_lowercase();
+        let metric = agg.title.to_ascii_lowercase();
         let peak = agg.max_ms;
         if metric.contains("present lateness") || metric.contains("gpu active") {
             return if peak >= 16.7 {
@@ -3180,7 +3181,7 @@ fn event_severity(preset: Preset, agg: &EventAgg) -> &'static str {
         && agg.first_schema.starts_with("metal-perf-overview-")
         && !gpu_overview_duration_schema(&agg.first_schema)
     {
-        let metric = agg.detail.to_ascii_lowercase();
+        let metric = agg.title.to_ascii_lowercase();
         if metric.contains("skipped frames") {
             return if agg.max_ms >= 30.0 {
                 "high"
@@ -3210,35 +3211,43 @@ fn event_severity(preset: Preset, agg: &EventAgg) -> &'static str {
     }
 }
 
+fn event_detail_suffix(agg: &EventAgg) -> String {
+    if agg.detail.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", agg.detail)
+    }
+}
+
 fn event_excerpt(preset: Preset, agg: &EventAgg) -> String {
     if preset == Preset::Oslog {
         let msg = attr_value(&agg.representative, "message").unwrap_or_default();
         return format!(
-            "n={} {} msg={}",
+            "n={}{} msg={}",
             agg.count,
-            agg.detail,
+            event_detail_suffix(agg),
             output::truncate_chars(&msg, 90)
         );
     }
     let mut out = if preset == Preset::Gpu && agg.first_schema == "metal-command-buffer-completed" {
-        format!("n={} {}", agg.count, agg.detail)
+        format!("n={}{}", agg.count, event_detail_suffix(agg))
     } else if preset == Preset::Gpu && agg.first_schema.starts_with("metal-perf-overview-") {
         if gpu_overview_duration_schema(&agg.first_schema) {
             format!(
-                "avg={} peak={} n={} frames={} {}",
+                "avg={} peak={} n={} frames={}{}",
                 format_duration_ms(gpu_overview_avg_ms(agg)),
                 format_duration_ms(agg.max_ms),
                 agg.count,
                 agg.bytes as u64,
-                agg.detail
+                event_detail_suffix(agg)
             )
         } else if gpu_overview_additive_metric(agg) {
             format!(
-                "sum={} peak={} n={} {}",
+                "sum={} peak={} n={}{}",
                 round2(agg.total_ms),
                 round2(agg.max_ms),
                 agg.count,
-                agg.detail
+                event_detail_suffix(agg)
             )
         } else {
             let avg = if agg.count > 0 {
@@ -3247,22 +3256,22 @@ fn event_excerpt(preset: Preset, agg: &EventAgg) -> String {
                 0.0
             };
             format!(
-                "avg={} peak={} n={} {}",
+                "avg={} peak={} n={}{}",
                 round2(avg),
                 round2(agg.max_ms),
                 agg.count,
-                agg.detail
+                event_detail_suffix(agg)
             )
         }
     } else if preset == Preset::Network {
-        format!("n={} {}", agg.count, agg.detail)
+        format!("n={}{}", agg.count, event_detail_suffix(agg))
     } else {
         format!(
-            "total={} max={} n={} {}",
+            "total={} max={} n={}{}",
             format_duration_ms(agg.total_ms),
             format_duration_ms(agg.max_ms),
             agg.count,
-            agg.detail
+            event_detail_suffix(agg)
         )
     };
     if agg.error_count > 0 {

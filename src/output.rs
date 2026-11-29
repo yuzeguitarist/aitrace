@@ -241,6 +241,32 @@ fn compact_finding_table(value: Value, trace: Option<&str>) -> Value {
             present.retain(|(present_key, _)| *present_key != key);
         }
     }
+    let schema_prefix = if present.iter().any(|(key, _)| *key == "schema") {
+        let values = rows
+            .iter()
+            .filter_map(|row| {
+                row.as_mapping()
+                    .and_then(|row| row.get(Value::String("schema".to_string())))
+                    .map(yaml_scalar_text)
+                    .filter(|value| !value.is_empty())
+            })
+            .collect::<Vec<_>>();
+        common_compressible_prefix(&values).filter(|prefix| prefix.len() >= 12)
+    } else {
+        None
+    };
+    if let Some(prefix) = schema_prefix.as_deref() {
+        metadata.push(format!("schp={}", escape_schema_table_field(prefix)));
+    }
+    let ids_are_positional = rows.iter().enumerate().all(|(index, row)| {
+        row.as_mapping()
+            .and_then(|row| row.get(Value::String("id".to_string())))
+            .map(yaml_scalar_text)
+            .is_some_and(|id| id.ends_with(&format!(".hotspot.{}", index + 1)))
+    });
+    if ids_are_positional {
+        present.retain(|(key, _)| *key != "id");
+    }
     let symbol_is_title = rows.iter().all(|row| {
         let row = row.as_mapping().expect("validated finding row");
         let symbol = row
@@ -266,7 +292,7 @@ fn compact_finding_table(value: Value, trace: Option<&str>) -> Value {
             .get(Value::String("title".to_string()))
             .map(yaml_scalar_text)
             .unwrap_or_default();
-        !module.is_empty() && module == title
+        !module.is_empty() && (module == title || title.starts_with(&format!("{module}/")))
     });
     if module_is_title {
         present.retain(|(key, _)| *key != "module");
@@ -318,12 +344,43 @@ fn compact_finding_table(value: Value, trace: Option<&str>) -> Value {
                 } else {
                     value
                 };
+                let value = if *key == "schema" {
+                    schema_prefix
+                        .as_deref()
+                        .and_then(|prefix| value.strip_prefix(prefix).map(str::to_string))
+                        .unwrap_or(value)
+                } else {
+                    value
+                };
                 escape_schema_table_field(&value)
             })
             .collect::<Vec<_>>();
         table.push_str(&fields.join("|"));
     }
     Value::String(table)
+}
+
+fn common_compressible_prefix(values: &[String]) -> Option<String> {
+    let first = values.first()?;
+    let mut prefix_len = first.len();
+    for value in &values[1..] {
+        prefix_len = first
+            .char_indices()
+            .zip(value.char_indices())
+            .take_while(|((_, left), (_, right))| left == right)
+            .map(|((index, ch), _)| index + ch.len_utf8())
+            .last()
+            .unwrap_or(0);
+        if prefix_len == 0 {
+            return None;
+        }
+    }
+    let delimiter = first[..prefix_len]
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| matches!(ch, '-' | '_' | '.' | ':'))
+        .map(|(index, ch)| index + ch.len_utf8())?;
+    (delimiter >= 12).then(|| first[..delimiter].to_string())
 }
 
 fn numeric_text_eq(left: &str, right: &str) -> bool {
@@ -585,9 +642,39 @@ findings:
         let compact = serde_yaml::to_string(&compact_value(value)).unwrap();
         assert!(compact.contains("f: |-"));
         assert!(compact.contains("sch=NetworkConnectionStats"));
-        assert!(compact.contains("i|sev|ti|s|ev|ex"));
-        assert!(compact.contains("network.hotspot.1|low|code (863)|140.5"));
+        assert!(compact.contains("sev|ti|s|ev|ex"));
+        assert!(compact.contains("low|code (863)|140.5"));
+        assert!(!compact.contains("network.hotspot.1|low"));
         assert!(!compact.contains("percent_hint"));
+    }
+
+    #[test]
+    fn compact_findings_share_long_schema_prefixes() {
+        let value = serde_yaml::from_str::<Value>(
+            r#"
+findings:
+- id: gpu.hotspot.1
+  severity: high
+  title: Skipped Frames
+  score: 10
+  schema: metal-perf-overview-layer-count-metric
+  evidence: g:1:28:2
+  excerpt: sum=144
+- id: gpu.hotspot.2
+  severity: low
+  title: Frame Interval
+  score: 1
+  schema: metal-perf-overview-layer-duration-metric
+  evidence: g:1:12:1
+  excerpt: avg=8ms
+"#,
+        )
+        .unwrap();
+        let compact = serde_yaml::to_string(&compact_value(value)).unwrap();
+        assert!(compact.contains("schp=metal-perf-overview-layer-"));
+        assert!(compact.contains("|count-metric|"));
+        assert!(compact.contains("|duration-metric|"));
+        assert!(!compact.contains("|metal-perf-overview-layer-count-metric|"));
     }
 
     #[test]

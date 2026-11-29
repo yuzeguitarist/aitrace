@@ -996,7 +996,29 @@ fn build_index(
         });
     }
 
-    with_transaction(conn, |conn| cache::set_meta(conn, "complete", "true"))?;
+    let indexed_run_marker = resolved_run
+        .clone()
+        .or_else(|| toc.runs.last().map(|run| run.number.clone()));
+    with_transaction(conn, |conn| {
+        cache::set_meta(conn, "complete", "true")?;
+        for preset in selected.iter().copied() {
+            cache::set_meta(conn, &format!("indexed:{}:any", preset.as_str()), "true")?;
+            if let Some(run) = indexed_run_marker.as_deref() {
+                cache::set_meta(
+                    conn,
+                    &format!("indexed:{}:run:{}", preset.as_str(), run),
+                    "true",
+                )?;
+                cache::set_meta(
+                    conn,
+                    &format!("latest_indexed_run:{}", preset.as_str()),
+                    run,
+                )?;
+                cache::set_meta(conn, "latest_indexed_run:any", run)?;
+            }
+        }
+        Ok(())
+    })?;
     let indexed_rows = cache::row_count(conn, None)?;
     Ok(IndexOutput {
         kind: "aitrace.index.v1",

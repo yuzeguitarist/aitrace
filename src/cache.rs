@@ -11,7 +11,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-pub const PARSER_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-perf40");
+pub const PARSER_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-perf41");
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CacheInfo {
@@ -630,6 +630,10 @@ pub fn raw_fragment(conn: &Connection, evidence_id: &str) -> Result<Option<RawFr
 }
 
 pub fn indexed_preset_exists(conn: &Connection, preset: Preset) -> Result<bool> {
+    let key = format!("indexed:{}:any", preset.as_str());
+    if get_meta(conn, &key)?.as_deref() == Some("true") {
+        return Ok(true);
+    }
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM rows WHERE preset = ?1",
         params![preset.as_str()],
@@ -639,6 +643,10 @@ pub fn indexed_preset_exists(conn: &Connection, preset: Preset) -> Result<bool> 
 }
 
 pub fn indexed_preset_run_exists(conn: &Connection, preset: Preset, run: &str) -> Result<bool> {
+    let key = format!("indexed:{}:run:{}", preset.as_str(), run);
+    if get_meta(conn, &key)?.as_deref() == Some("true") {
+        return Ok(true);
+    }
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM rows WHERE preset = ?1 AND run = ?2",
         params![preset.as_str(), run],
@@ -648,6 +656,12 @@ pub fn indexed_preset_run_exists(conn: &Connection, preset: Preset, run: &str) -
 }
 
 pub fn latest_indexed_run(conn: &Connection, preset: Option<Preset>) -> Result<Option<String>> {
+    let key = preset
+        .map(|preset| format!("latest_indexed_run:{}", preset.as_str()))
+        .unwrap_or_else(|| "latest_indexed_run:any".to_string());
+    if let Some(run) = get_meta(conn, &key)? {
+        return Ok(Some(run));
+    }
     let sql = if preset.is_some() {
         r#"
         SELECT run FROM rows

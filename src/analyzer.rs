@@ -7230,7 +7230,10 @@ mod tests {
         cache::set_meta(&conn, "truncated:network:1:5", "true").unwrap();
         cache::clear_truncation_meta_for_presets(&conn, &["gpu"]).unwrap();
         let remaining = cache::meta_entries_with_prefix(&conn, "truncated:").unwrap();
-        let keys = remaining.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>();
+        let keys = remaining
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect::<Vec<_>>();
         assert!(keys.contains(&"truncated:cpu:1:0"));
         assert!(keys.contains(&"truncated:network:1:5"));
         assert!(!keys.contains(&"truncated:gpu:1:2"));

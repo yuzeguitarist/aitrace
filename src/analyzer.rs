@@ -318,7 +318,11 @@ pub fn summary(
 ) -> Result<()> {
     let (conn, cache_info, resolved_run) =
         ensure_index_for(&trace, Some(preset), no_auto_index, run.as_deref())?;
-    let target = target.or_else(|| cache::get_meta(&conn, "target_name").ok().flatten());
+    let target = if preset == Preset::Memory {
+        target.or_else(|| cache::get_meta(&conn, "target_name").ok().flatten())
+    } else {
+        target
+    };
     let findings = if preset == Preset::Cpu {
         let rows = cache::load_rows_for_preset(
             &conn,
@@ -374,7 +378,7 @@ pub fn summary(
             &conn,
             preset,
             resolved_run.as_deref(),
-            target.as_deref(),
+            None,
             thread.as_deref(),
             false,
             250_000,
